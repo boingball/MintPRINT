@@ -31,22 +31,15 @@ MintPrint Settings for setup, discovery and test printing.
 <img width="525" height="327" alt="image" src="https://github.com/user-attachments/assets/ba4cfd1f-8b0f-4aee-91b9-a6b221712ca5" />
 
 
-## What's new in 1.3.4
+## What's new in 1.4.0
 
-- **MintPrint Settings can always be closed:** if the saved printer is switched
-  off, the startup status refresh no longer ignores the close gadget, and it
-  gives up sooner.
-- **Final driver revision 41.19.**
-- **Selected-unit Test Print:** testing Unit1-Unit7 uses that profile for the
-  one job without replacing the active printer.
-- **Non-destructive activation:** Activate writes a separate live profile;
-  Unit0-Unit7 are preserved as independent saved printer profiles.
-- **Query results now save correctly:** media/tray, colour, quality and scaling
-  choices selected by **Query Printer** are synchronised with the Unit config,
-  including on the AmigaOS 2.x-compatible event path.
-- **Failed RAM-spooled jobs are recoverable:** **View Spooler** shows the
-  current RAM/T: job and keeps a failed rendered document available for Retry,
-  Copies or Delete. Successful RAM jobs are still removed automatically.
+- **Print to PDF:** tick one box in MintPrint Settings and a Unit saves PDF
+  files in a drawer you choose, instead of printing on paper. One file per
+  print job, no printer or TCP/IP stack needed, and `PRT:` text stays
+  searchable. Your real printer keeps its own Unit.
+- **Faster JPEG and PDF pages** wherever the paper is blank.
+- **MintPrint Settings starts without a TCP/IP stack.**
+- **Driver revision 41.20.**
 
 [Full release history and technical details](CHANGELOG.md)
 

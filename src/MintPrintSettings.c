@@ -30,6 +30,8 @@
 #endif
 #include <proto/intuition.h>
 #include <proto/gadtools.h>
+#include <proto/asl.h>
+#include <libraries/asl.h>
 #include <proto/graphics.h>
 typedef long ssize_t;
 #include <clib/alib_protos.h>
@@ -119,6 +121,9 @@ extern struct ExecBase *SysBase;
 #define GAD_SPOOL_KEEP 21
 #define GAD_VIEW_SPOOL 22
 #define GAD_TEST_SUITE 23
+#define GAD_PDF_ENABLE 24
+#define GAD_PDF_DIR 25
+#define GAD_PDF_CHOOSE 26
 
 /* Spooler management window gadget IDs (separate window/gadget list, like
  * the discovery selection dialog's GAD_DISC_* above). */
@@ -203,7 +208,7 @@ static BOOL mp_copy_file(CONST_STRPTR src, CONST_STRPTR dst);
 
 // Define the USED macro for GCC
 #define USED __attribute__((used))
-#define MINTPRINT_SETTINGS_VERSION "1.3.4"
+#define MINTPRINT_SETTINGS_VERSION "1.4.0"
 #define MINTPRINT_DRIVER_DEST ((CONST_STRPTR)"DEVS:Printers/MintPRINT")
 
 /* MintPrint Settings now ships as a single drawer containing both bundled
@@ -229,7 +234,7 @@ static BOOL mp_read_driver_version(CONST_STRPTR path, struct MPDriverVersion *ou
 
 /* Visible both to AmigaOS's Version command and in the About requester. */
 static const char USED mintprint_version[] =
-    "$VER: MintPrintSettings " MINTPRINT_SETTINGS_VERSION " (23.10.2026)";
+    "$VER: MintPrintSettings " MINTPRINT_SETTINGS_VERSION " (25.12.2026)";
 
 // Simple extension check
 BOOL has_extension(const char *filename, const char *ext) {
@@ -781,6 +786,16 @@ char driver_sides_buffer[MAX_ATTR_LEN] = "";
  * with the rest of the Spooler gadget's static storage) for how its
  * choices are populated. */
 char driver_spool_buffer[MAX_ATTR_LEN] = "RAM";
+/* Print to PDF (PDF=/PDF_DIR=): this Unit writes one PDF per print job into
+ * driver_pdf_dir and never touches the network. The Unit's printer address,
+ * engine and model are kept as they were, so unticking it gives the real
+ * printer back. */
+#define MP_PDF_DEFAULT_DIR "SYS:PDFs"
+#define MP_PDF_UNIT_NAME   "Print to PDF"
+static BOOL driver_pdf = FALSE;
+static char driver_pdf_dir[MP_CONFIG_PDF_DIR_MAX] = MP_PDF_DEFAULT_DIR;
+/* FALSE when no TCP/IP stack was found and the user chose to carry on. */
+static BOOL mp_network_available = TRUE;
 /* Keeps every hard-drive-spooled job under a unique retained name (see
  * driver_core.c's mp_job_begin()) for the Spooler management window to
  * list. Only meaningful - and only enabled in the GUI - when
@@ -797,7 +812,7 @@ char printer_icon_uri[256] = "";
  * bottom row is MP_MARKER_AREA_BOTTOM, 115) and the Sides/Quality row
  * below (TopEdge 162). The artwork is deliberately kept above that row
  * on the taller-font OS 2.x screens. */
-#define MP_PRINTER_ICON_TOP   119
+#define MP_PRINTER_ICON_TOP   120
 #define MP_PRINTER_ICON_SIZE   42
 #define MP_PRINTER_ICON_TEMP  "T:MintPRINT-printer-icon.img"
 #define MP_PRINTER_ICON_PIXELS (MP_PRINTER_ICON_SIZE * MP_PRINTER_ICON_SIZE)
@@ -930,7 +945,9 @@ static void mp_update_model_display(struct Window *win) {
     SetAPen(rp, old_apen);
 
     GT_SetGadgetAttrs(g, win, NULL,
-                      GTTX_Text, (ULONG)printer_make_model,
+                      GTTX_Text, (ULONG)(driver_pdf ?
+                          "PDF files (no printer needed)" :
+                          printer_make_model),
                       TAG_DONE);
 }
 
@@ -1137,6 +1154,12 @@ static void peek_unit_model(int idx, char *out, int out_size) {
 
     while (FGets(file, line, sizeof(line))) {
         trim_config_line(line);
+        /* PDF= is written before MODEL=, so it is always seen first. */
+        if (strcmp(line, "PDF=1") == 0) {
+            strncpy(out, MP_PDF_UNIT_NAME, out_size - 1);
+            out[out_size - 1] = '\0';
+            break;
+        }
         if (strncmp(line, "MODEL=", 6) == 0 && line[6]) {
             strncpy(out, line + 6, out_size - 1);
             out[out_size - 1] = '\0';
@@ -1163,7 +1186,9 @@ static void refresh_unit_dropdown(struct Window *win) {
         mp_unit_label_ptrs[i] = mp_unit_label_storage[i];
         mp_unit_label_storage[i][0] = '\0';
 
-        if (i == current_unit_index && printer_make_model[0]) {
+        if (i == current_unit_index && driver_pdf) {
+            strcpy(model, MP_PDF_UNIT_NAME);
+        } else if (i == current_unit_index && printer_make_model[0]) {
             strncpy(model, printer_make_model, sizeof(model) - 1);
             model[sizeof(model) - 1] = '\0';
         } else {
@@ -1326,10 +1351,79 @@ static void capture_driver_settings(struct Window *win) {
         driver_path_buffer[sizeof(driver_path_buffer) - 1] = '\0';
     }
 
+    g = find_gadget_by_id(GAD_PDF_DIR);
+    value = mp_string_gadget_value(g);
+    if (value) {
+        strncpy(driver_pdf_dir, value, sizeof(driver_pdf_dir) - 1);
+        driver_pdf_dir[sizeof(driver_pdf_dir) - 1] = '\0';
+    }
+
     /* Every cycle gadget updates its persisted backing value from the
      * IDCMP message code as the user changes it. */
-    warn_if_engine_unsupported(driver_engine_buffer);
+    if (!driver_pdf)
+        warn_if_engine_unsupported(driver_engine_buffer);
 }
+
+/* The driver's file access runs in a Process with no current directory, so a
+ * drawer name must be complete. */
+static BOOL mp_pdf_dir_ok(void) {
+    const char *colon = strchr(driver_pdf_dir, ':');
+
+    if (colon && colon != driver_pdf_dir) return TRUE;
+    printf("Save in: needs a full name such as Work:PDFs\n");
+    return FALSE;
+}
+
+/* Creates the drawer (with no icon problem to solve: the driver would create
+ * it too) so that a mistyped volume is reported now, not at print time. */
+static void mp_ensure_pdf_dir(void) {
+    char path[MP_CONFIG_PDF_DIR_MAX];
+    struct Process *me = (struct Process *)FindTask(NULL);
+    APTR old_window = me->pr_WindowPtr;
+    size_t len;
+    BPTR lock;
+
+    if (!driver_pdf || !mp_pdf_dir_ok()) return;
+    strcpy(path, driver_pdf_dir);
+    len = strlen(path);
+    while (len && path[len - 1] == '/') path[--len] = '\0';
+
+    me->pr_WindowPtr = (APTR)-1L; /* no "Please insert volume" requester */
+    lock = Lock((CONST_STRPTR)path, ACCESS_READ);
+    if (!lock && len && path[len - 1] != ':') lock = CreateDir((CONST_STRPTR)path);
+    me->pr_WindowPtr = old_window;
+
+    if (lock) UnLock(lock);
+    else printf("Warning: could not find or create %s\n", path);
+}
+
+/* What a Print to PDF Unit's gadgets held for its real printer. Kept here
+ * while the box is ticked and as PRINTER_xxx= lines in the profile (which the
+ * driver ignores), so unticking puts them back even after a reload. */
+static struct {
+    BOOL valid;
+    char media[MAX_ATTR_LEN];
+    char source[MAX_ATTR_LEN];
+    char color[MAX_ATTR_LEN];
+    char quality[MAX_ATTR_LEN];
+    char scaling[MAX_ATTR_LEN];
+    char sides[MAX_ATTR_LEN];
+    int resolution;
+} mp_pdf_saved;
+
+static const struct {
+    const char *key;
+    char *value;
+} mp_pdf_saved_lines[] = {
+    { "PRINTER_MEDIA=",   mp_pdf_saved.media },
+    { "PRINTER_SOURCE=",  mp_pdf_saved.source },
+    { "PRINTER_COLOR=",   mp_pdf_saved.color },
+    { "PRINTER_QUALITY=", mp_pdf_saved.quality },
+    { "PRINTER_SCALING=", mp_pdf_saved.scaling },
+    { "PRINTER_SIDES=",   mp_pdf_saved.sides }
+};
+#define MP_PDF_SAVED_LINES \
+    ((int)(sizeof(mp_pdf_saved_lines) / sizeof(mp_pdf_saved_lines[0])))
 
 static BOOL write_driver_config_file(CONST_STRPTR filename) {
     BPTR file;
@@ -1337,7 +1431,17 @@ static BOOL write_driver_config_file(CONST_STRPTR filename) {
     int port = -1;
     char line[192];
 
-    if (!parse_ip_and_port(ip_buffer, host, sizeof(host), &port) || !host[0]) {
+    if (driver_pdf) {
+        /* No printer is needed; keep a valid address if there is one. */
+        if (!parse_ip_and_port(ip_buffer, host, sizeof(host), &port)) {
+            host[0] = '\0';
+            port = 80;
+        }
+        if (!mp_pdf_dir_ok()) return FALSE;
+        if (driver_path_buffer[0] != '/')
+            strcpy(driver_path_buffer, "/ipp/print");
+    } else if (!parse_ip_and_port(ip_buffer, host, sizeof(host), &port) ||
+               !host[0]) {
         printf("Invalid printer IPv4 address: %s\n", ip_buffer);
         return FALSE;
     }
@@ -1387,10 +1491,37 @@ static BOOL write_driver_config_file(CONST_STRPTR filename) {
     FPuts(file, line);
     snprintf(line, sizeof(line), "PWG_SHEET_BACK=%s\n", pwg_sheet_back_value);
     FPuts(file, line);
+    snprintf(line, sizeof(line), "PDF=%d\n", driver_pdf ? 1 : 0);
+    FPuts(file, line);
+    snprintf(line, sizeof(line), "PDF_DIR=%s\n", driver_pdf_dir);
+    FPuts(file, line);
+    if (driver_pdf && mp_pdf_saved.valid) {
+        int i;
+
+        for (i = 0; i < MP_PDF_SAVED_LINES; ++i) {
+            snprintf(line, sizeof(line), "%s%s\n", mp_pdf_saved_lines[i].key,
+                     mp_pdf_saved_lines[i].value);
+            FPuts(file, line);
+        }
+        snprintf(line, sizeof(line), "PRINTER_RESOLUTION=%d\n",
+                 mp_pdf_saved.resolution);
+        FPuts(file, line);
+    }
     snprintf(line, sizeof(line), "MODEL=%s\n", printer_make_model);
     FPuts(file, line);
     Close(file);
     return TRUE;
+}
+
+/* A driver older than 41.20 ignores PDF= and would send the job to the
+ * Unit's old printer address instead. */
+static void mp_warn_old_pdf_driver(void) {
+    struct MPDriverVersion ver;
+
+    if (!driver_pdf) return;
+    if (!mp_read_driver_version(MINTPRINT_DRIVER_DEST, &ver) ||
+        ver.version < 41 || (ver.version == 41 && ver.revision < 20))
+        printf("Print to PDF needs driver 41.20: install the new driver.\n");
 }
 
 static BOOL save_driver_config(struct Window *win) {
@@ -1406,6 +1537,8 @@ static BOOL save_driver_config(struct Window *win) {
 
     capture_driver_settings(win);
     mp_ensure_hidden_spool_dir(driver_spool_buffer);
+    mp_ensure_pdf_dir();
+    mp_warn_old_pdf_driver();
 
     if (!ensure_config_dir((CONST_STRPTR)"ENV:MintPRINT")) {
         printf("Could not create/find ENV:MintPRINT\n");
@@ -1480,6 +1613,9 @@ static BOOL load_driver_config(void) {
     driver_sides_buffer[0] = '\0';
     strcpy(driver_spool_buffer, "RAM");
     driver_spool_keep = FALSE;
+    driver_pdf = FALSE;
+    memset(&mp_pdf_saved, 0, sizeof(mp_pdf_saved));
+    strcpy(driver_pdf_dir, MP_PDF_DEFAULT_DIR);
     strcpy(pwg_sheet_back_value, "normal");
     printer_make_model[0] = '\0';
 
@@ -1574,6 +1710,28 @@ static BOOL load_driver_config(void) {
                 strncpy(driver_spool_buffer, spool,
                         sizeof(driver_spool_buffer) - 1);
                 driver_spool_buffer[sizeof(driver_spool_buffer) - 1] = '\0';
+            }
+        } else if (strncmp(line, "PRINTER_RESOLUTION=", 19) == 0) {
+            mp_pdf_saved.resolution = (atoi(line + 19) == 600) ? 600 : 300;
+            mp_pdf_saved.valid = TRUE;
+        } else if (strncmp(line, "PRINTER_", 8) == 0) {
+            int i;
+
+            for (i = 0; i < MP_PDF_SAVED_LINES; ++i) {
+                size_t len = strlen(mp_pdf_saved_lines[i].key);
+
+                if (strncmp(line, mp_pdf_saved_lines[i].key, len) == 0) {
+                    strncpy(mp_pdf_saved_lines[i].value, line + len,
+                            MAX_ATTR_LEN - 1);
+                    mp_pdf_saved_lines[i].value[MAX_ATTR_LEN - 1] = '\0';
+                }
+            }
+        } else if (strncmp(line, "PDF=", 4) == 0) {
+            driver_pdf = (line[4] == '1') ? TRUE : FALSE;
+        } else if (strncmp(line, "PDF_DIR=", 8) == 0) {
+            if (line[8]) {
+                strncpy(driver_pdf_dir, line + 8, sizeof(driver_pdf_dir) - 1);
+                driver_pdf_dir[sizeof(driver_pdf_dir) - 1] = '\0';
             }
         } else if (strncmp(line, "SPOOL_KEEP=", 11) == 0) {
             driver_spool_keep = (line[11] == '0') ? FALSE : TRUE;
@@ -1951,9 +2109,9 @@ static void mp_set_test_print_enabled(struct Window *win, BOOL enabled)
 static void mp_update_spool_keep_gadget(struct Window *win)
 {
     struct Gadget *g = find_gadget_by_id(GAD_SPOOL_KEEP);
-    BOOL available = mp_spool_keep_available();
+    BOOL available = mp_spool_keep_available() && !driver_pdf;
 
-    if (!available) driver_spool_keep = FALSE;
+    if (!mp_spool_keep_available()) driver_spool_keep = FALSE;
 
     if (g && win) {
         GT_SetGadgetAttrs(g, win, NULL,
@@ -2039,6 +2197,45 @@ static void mp_test_print_mark_duplex_second_page(void)
     Text(rp, (STRPTR)marker, sizeof(marker) - 1);
 }
 
+/* Finds the newest Print-*.pdf in the Save in: drawer. The names start with
+ * the date and time, so the newest is simply the last in order. */
+static BOOL mp_newest_pdf(char *name, int name_size, LONG *bytes)
+{
+    struct FileInfoBlock *fib;
+    BPTR lock;
+    BOOL found = FALSE;
+
+    name[0] = '\0';
+    if (bytes) *bytes = 0;
+    lock = Lock((CONST_STRPTR)driver_pdf_dir, ACCESS_READ);
+    if (!lock) return FALSE;
+    fib = (struct FileInfoBlock *)AllocDosObject(DOS_FIB, NULL);
+    if (fib) {
+        if (Examine(lock, fib)) {
+            while (ExNext(lock, fib)) {
+                const char *file = (const char *)fib->fib_FileName;
+                size_t len = strlen(file);
+
+                if (fib->fib_DirEntryType >= 0 || len < 10 ||
+                    strncmp(file, "Print-", 6) != 0 ||
+                    strcmp(file + len - 4, ".pdf") != 0 ||
+                    strcmp(file, name) <= 0)
+                    continue;
+                strncpy(name, file, name_size - 1);
+                name[name_size - 1] = '\0';
+                if (bytes) *bytes = fib->fib_Size;
+                found = TRUE;
+            }
+        }
+        FreeDosObject(DOS_FIB, fib);
+    }
+    UnLock(lock);
+    return found;
+}
+
+/* The newest PDF before the current Test Print started. */
+static char mp_test_print_last_pdf[64];
+
 static void mp_test_print_complete(struct Window *win)
 {
     LONG ioerr;
@@ -2072,6 +2269,15 @@ static void mp_test_print_complete(struct Window *win)
                ioerr, request_error);
     } else if (mp_test_suite_capture_mode) {
         printf("Test Suite capture complete; no printer job was sent\n");
+    } else if (driver_pdf) {
+        char name[64];
+        LONG bytes = 0;
+
+        if (mp_newest_pdf(name, sizeof(name), &bytes) &&
+            strcmp(name, mp_test_print_last_pdf) != 0)
+            printf("Saved %s (%ld KB)\n", name, (long)((bytes + 1023) / 1024));
+        else
+            printf("No PDF was saved: check the drawer and free space\n");
     } else {
         /* A real OS 2.04 capture returned no I/O error despite the driver
          * logging an IPP connection timeout during Render(4). A completed
@@ -2152,10 +2358,13 @@ static BOOL mintprint_test_page(struct Window *win) {
     BOOL have_installed_ver;
     UWORD tw;
     const char *title = "MintPRINT";
-    const char *tagline = "Network Printer Test Page";
+    const char *tagline = driver_pdf ? "Print to PDF Test Page" :
+                                       "Network Printer Test Page";
     const char *colour_label = "Colour Test";
     const char *settings_label = "Version & Settings";
-    const char *footer1 = "printer.device -> MintPRINT -> IPP";
+    const char *footer1 = driver_pdf ?
+        "printer.device -> MintPRINT -> PDF" :
+        "printer.device -> MintPRINT -> IPP";
     const char *footer2 = "github.com/boingball/MintPRINT";
     static const char *swatch_names[MP_TESTPAGE_COLORS] =
         { "Wht", "Blk", "Red", "Grn", "Blu", "Cyn", "Mag", "Yel" };
@@ -2215,11 +2424,17 @@ static BOOL mintprint_test_page(struct Window *win) {
         snprintf(info_lines[num_info_lines++], sizeof(info_lines[0]),
                  "Driver: not installed");
     snprintf(info_lines[num_info_lines++], sizeof(info_lines[0]),
-             "Printer: %s", printer_make_model[0] ? printer_make_model : "(unknown model)");
+             "Printer: %s", driver_pdf ? MP_PDF_UNIT_NAME :
+             printer_make_model[0] ? printer_make_model : "(unknown model)");
+    if (driver_pdf)
+        snprintf(info_lines[num_info_lines++], sizeof(info_lines[0]),
+                 "Saved in: %s", driver_pdf_dir);
+    else
+        snprintf(info_lines[num_info_lines++], sizeof(info_lines[0]),
+                 "Host: %s%s", ip_buffer, driver_path_buffer);
     snprintf(info_lines[num_info_lines++], sizeof(info_lines[0]),
-             "Host: %s%s", ip_buffer, driver_path_buffer);
-    snprintf(info_lines[num_info_lines++], sizeof(info_lines[0]),
-             "Format: %s   DPI: %d", driver_engine_buffer, driver_resolution);
+             "Format: %s   DPI: %d", driver_pdf ? "pdf" : driver_engine_buffer,
+             driver_resolution);
     snprintf(info_lines[num_info_lines++], sizeof(info_lines[0]),
              "Media: %s   Source: %s",
              driver_media_buffer[0] ? driver_media_buffer : "auto",
@@ -2388,7 +2603,8 @@ static BOOL mintprint_test_page(struct Window *win) {
     test_print_job.request->io_SrcWidth = MP_TESTPAGE_WIDTH;
     test_print_job.request->io_SrcHeight = MP_TESTPAGE_HEIGHT;
 
-    is_postscript = strcmp(driver_engine_buffer, "postscript") == 0;
+    is_postscript = !driver_pdf &&
+                    strcmp(driver_engine_buffer, "postscript") == 0;
     if (is_postscript) {
         /* Give printer.device an exact portrait size and do not ask it to
          * centre the dump - see the MP_TEST_PS_WIDTH_MILS comment above. */
@@ -2424,17 +2640,29 @@ static BOOL mintprint_test_page(struct Window *win) {
          * that padding. Leave the full-page image left-aligned instead;
          * retain aspect handling, explicit dimensions and the user's
          * saved media choice. Application-driven centring is unchanged. */
-        test_print_job.request->io_Special = SPECIAL_ASPECT;
+        /* A PDF is exactly the size asked for, so there is no printer to
+         * hide the aspect correction printer.device makes for the screen
+         * mode's pixel shape: on a non-interlaced Workbench it halves the
+         * width of this already page-shaped canvas. */
+        test_print_job.request->io_Special = driver_pdf ? 0 : SPECIAL_ASPECT;
     }
 
     printf("Test Print: sending page through printer.device (dest %ld x %ld)...\n",
            (long)test_print_job.request->io_DestCols,
            (long)test_print_job.request->io_DestRows);
 
+    if (driver_pdf) {
+        /* Only the first lines of the box fit on a 256-line screen. */
+        custom_printf("CLEAR");
+        printf("Writing the test page, please wait...\n");
+        mp_newest_pdf(mp_test_print_last_pdf, sizeof(mp_test_print_last_pdf),
+                      NULL);
+    }
     test_print_job.extra_pages = requested_extra_pages;
     test_print_job.active = TRUE;
     mp_set_test_print_enabled(win, FALSE);
-    printf("Test Print started; MintPRINT remains responsive\n");
+    if (!driver_pdf)
+        printf("Test Print started; MintPRINT remains responsive\n");
     SendIO((struct IORequest *)test_print_job.request);
     return TRUE;
 }
@@ -3087,7 +3315,8 @@ void update_media_dropdown(struct Window *win) {
     int count = num_media_tray_mappings;
     int active = 0;
 
-    printf("Updating media dropdown, num_mappings=%d\n", num_media_tray_mappings);
+    if (!driver_pdf)
+        printf("Updating media dropdown, num_mappings=%d\n", num_media_tray_mappings);
 
     if (count <= 0) {
         count = 1;
@@ -3107,10 +3336,16 @@ void update_media_dropdown(struct Window *win) {
             mp_pretty_tray_name(tray, tray_pretty, sizeof(tray_pretty));
 
             mp_media_label_ptrs[i] = mp_media_label_storage[i];
-            snprintf(mp_media_label_storage[i],
-                     sizeof(mp_media_label_storage[i]),
-                     "%s (%s)", media_pretty, tray_pretty);
-            printf("Dropdown item %d: %s\n",
+            if (driver_pdf) /* a file has no paper tray */
+                snprintf(mp_media_label_storage[i],
+                         sizeof(mp_media_label_storage[i]),
+                         "%s", media_pretty);
+            else
+                snprintf(mp_media_label_storage[i],
+                         sizeof(mp_media_label_storage[i]),
+                         "%s (%s)", media_pretty, tray_pretty);
+            if (!driver_pdf)
+                printf("Dropdown item %d: %s\n",
                    i, mp_media_label_storage[i]);
         }
 
@@ -4045,6 +4280,157 @@ static void mp_draw_printer_icon(void);
 static void mp_clear_printer_icon(void);
 static BOOL mp_load_printer_icon_cache(BOOL require_uri_match);
 
+static void mp_set_gadget_disabled(struct Window *win, UWORD id, BOOL off) {
+    struct Gadget *g = find_gadget_by_id(id);
+
+    if (g && win)
+        GT_SetGadgetAttrs(g, win, NULL, GA_Disabled, (ULONG)off, TAG_DONE);
+}
+
+/* The PDF "printer" reports its own capabilities, so the paper size, colour
+ * and DPI gadgets need no Query. */
+static void mp_seed_pdf_capabilities(void) {
+    static const char *const paper[] = {
+        "iso_a4_210x297mm", "na_letter_8.5x11in", "na_legal_8.5x14in",
+        "iso_a3_297x420mm", "iso_a5_148x210mm"
+    };
+    int i;
+
+    mp_cache_clear_capabilities();
+    num_media_tray_mappings = (int)(sizeof(paper) / sizeof(paper[0]));
+    for (i = 0; i < num_media_tray_mappings; ++i) {
+        memset(&media_tray_map[i], 0, sizeof(media_tray_map[i]));
+        strcpy(media_tray_map[i].media, paper[i]);
+    }
+    strcpy(supported_print_modes[0], "color");
+    strcpy(supported_print_modes[1], "monochrome");
+    num_supported_print_modes = 2;
+    supported_dpi[0] = 300;
+    supported_dpi[1] = 600;
+    num_supported_dpi = 2;
+}
+
+/* Shows the current Unit as a PDF printer or as a network printer. toggled
+ * is TRUE when the user has just clicked the box. */
+static void mp_apply_pdf_mode(struct Window *win, BOOL toggled) {
+    static const UWORD network_gadgets[] = {
+        GAD_IP_STRING, GAD_IPP_PATH, GAD_DISCOVER_BUTTON, GAD_QUERY_BUTTON,
+        GAD_ENGINE
+    };
+    struct Gadget *g;
+    size_t i;
+
+    if (!win) return;
+
+    if (driver_pdf) {
+        if (toggled) {
+            strcpy(mp_pdf_saved.media, driver_media_buffer);
+            strcpy(mp_pdf_saved.source, driver_source_buffer);
+            strcpy(mp_pdf_saved.color, driver_color_buffer);
+            strcpy(mp_pdf_saved.quality, driver_quality_buffer);
+            strcpy(mp_pdf_saved.scaling, driver_scaling_buffer);
+            strcpy(mp_pdf_saved.sides, driver_sides_buffer);
+            mp_pdf_saved.resolution = driver_resolution;
+            mp_pdf_saved.valid = TRUE;
+        }
+        driver_source_buffer[0] = '\0';
+        driver_sides_buffer[0] = '\0';
+        mp_seed_pdf_capabilities();
+        update_media_dropdown(win);
+        update_print_mode_dropdown(win);
+        update_dpi_dropdown(win);
+        update_scaling_dropdown(win);
+        update_quality_dropdown(win);
+        update_sides_dropdown(win);
+        /* These describe what a printer should do with a page. */
+        strcpy(mp_scaling_label_storage[0], "Not used");
+        strcpy(mp_quality_label_storage[0], "Not used");
+        mp_set_gadget_disabled(win, GAD_SCALING_MODE, TRUE);
+        mp_set_gadget_disabled(win, GAD_QUALITY_MODE, TRUE);
+    } else if (toggled) {
+        if (mp_pdf_saved.valid) {
+            strcpy(driver_media_buffer, mp_pdf_saved.media);
+            strcpy(driver_source_buffer, mp_pdf_saved.source);
+            strcpy(driver_color_buffer, mp_pdf_saved.color);
+            strcpy(driver_quality_buffer, mp_pdf_saved.quality);
+            strcpy(driver_scaling_buffer, mp_pdf_saved.scaling);
+            strcpy(driver_sides_buffer, mp_pdf_saved.sides);
+            driver_resolution = mp_pdf_saved.resolution;
+        }
+        mp_cache_clear_capabilities();
+        if (load_capability_cache_for_current_endpoint())
+            apply_cached_capabilities(win);
+        else
+            apply_saved_option_state(win);
+        apply_job_defaults_to_gadgets(win);
+    }
+
+    for (i = 0; i < sizeof(network_gadgets) / sizeof(network_gadgets[0]); ++i)
+        mp_set_gadget_disabled(win, network_gadgets[i], driver_pdf);
+    mp_set_gadget_disabled(win, GAD_PDF_DIR, !driver_pdf);
+    mp_set_gadget_disabled(win, GAD_PDF_CHOOSE, !driver_pdf);
+
+    g = find_gadget_by_id(GAD_PDF_ENABLE);
+    if (g)
+        GT_SetGadgetAttrs(g, win, NULL, GTCB_Checked, (ULONG)driver_pdf,
+                          TAG_DONE);
+    g = find_gadget_by_id(GAD_PDF_DIR);
+    if (g)
+        GT_SetGadgetAttrs(g, win, NULL, GTST_String, (ULONG)driver_pdf_dir,
+                          TAG_DONE);
+    mp_update_spool_keep_gadget(win);
+    mp_update_model_display(win);
+    GT_RefreshWindow(win, NULL);
+    mp_draw_marker_strips();
+    mp_draw_sides_hint();
+    mp_draw_printer_icon();
+    if (toggled || driver_pdf)
+        printf(driver_pdf ?
+               "Each print job is saved as one PDF in %s\n" :
+               "This Unit prints to the network printer again\n",
+               driver_pdf_dir);
+}
+
+/* Drawer requester for "Save in:". asl.library is V37, like the rest. */
+static void mp_choose_pdf_dir(struct Window *win) {
+    struct Library *AslBase = OpenLibrary("asl.library", 37);
+    struct FileRequester *fr;
+    char *value = mp_string_gadget_value(find_gadget_by_id(GAD_PDF_DIR));
+
+    if (!AslBase) {
+        printf("asl.library not found - type the drawer name instead\n");
+        return;
+    }
+    if (value && value[0]) {
+        strncpy(driver_pdf_dir, value, sizeof(driver_pdf_dir) - 1);
+        driver_pdf_dir[sizeof(driver_pdf_dir) - 1] = '\0';
+    }
+    fr = (struct FileRequester *)AllocAslRequestTags(ASL_FileRequest,
+        ASLFR_TitleText, (ULONG)"Save PDFs in",
+        ASLFR_InitialDrawer, (ULONG)driver_pdf_dir,
+        ASLFR_Flags2, FRF_DRAWERSONLY,
+        TAG_DONE);
+    if (fr) {
+        if (AslRequestTags(fr, ASLFR_Window, (ULONG)win, TAG_DONE)) {
+            if (!fr->fr_Drawer || !fr->fr_Drawer[0]) {
+                printf("Pick a volume or drawer, for example Work:PDFs\n");
+            } else if (strlen((char *)fr->fr_Drawer) >=
+                       sizeof(driver_pdf_dir)) {
+                printf("That drawer name is too long\n");
+            } else {
+                struct Gadget *g = find_gadget_by_id(GAD_PDF_DIR);
+                strcpy(driver_pdf_dir, (char *)fr->fr_Drawer);
+                if (g)
+                    GT_SetGadgetAttrs(g, win, NULL,
+                                      GTST_String, (ULONG)driver_pdf_dir,
+                                      TAG_DONE);
+            }
+        }
+        FreeAslRequest(fr);
+    }
+    CloseLibrary(AslBase);
+}
+
 static void reload_current_unit(struct Window *win) {
     mp_cache_clear_capabilities();
     mp_clear_printer_icon();
@@ -4065,6 +4451,11 @@ static void reload_current_unit(struct Window *win) {
 
     apply_driver_config_to_gadgets(win);
 
+    if (driver_pdf) {
+        mp_apply_pdf_mode(win, FALSE);
+        return;
+    }
+
     if (load_capability_cache_for_current_endpoint()) {
         apply_cached_capabilities(win);
         custom_printf("Loaded cached printer capabilities\n");
@@ -4073,6 +4464,7 @@ static void reload_current_unit(struct Window *win) {
     }
 
     apply_job_defaults_to_gadgets(win);
+    mp_apply_pdf_mode(win, FALSE);
 
     {
         struct Gadget *print_mode_gadget = find_gadget_by_id(GAD_PRINT_MODE);
@@ -4214,11 +4606,11 @@ void custom_printf(const char *format, ...) {
  * hence ObtainBestPenA() per strip below rather than one of the four
  * pens (SetAPen 0-3) everything else in this window already uses. */
 #define MP_MARKER_AREA_LEFT     320
-#define MP_MARKER_AREA_TOP       57
-#define MP_MARKER_AREA_BOTTOM   115
+#define MP_MARKER_AREA_TOP       65
+#define MP_MARKER_AREA_BOTTOM   117
 #define MP_MARKER_COLS            2
 #define MP_MARKER_COL_GAP          6
-#define MP_MARKER_ROW_H           14
+#define MP_MARKER_ROW_H           13
 #define MP_MARKER_BAR_H            7
 #define MP_MARKER_MAX_STRIPS       6
 
@@ -4429,6 +4821,7 @@ static void mp_draw_marker_strips(void) {
     /* Clear only the compact panel; this rectangle contains no gadgets. */
     SetAPen(rp, 0);
     RectFill(rp, area_left, area_top, area_right, area_bottom);
+    if (driver_pdf) return; /* no ink in a file */
 
     SetAPen(rp, 1);
     Move(rp, area_left, area_top + font->tf_Baseline);
@@ -4625,7 +5018,7 @@ int load_ilbm_to_rgb(const char *filename, unsigned char **rgb_out, int *width_o
  * GadTools gadget: it is purely an explanatory picture for the Sides cycle.
  * ------------------------------------------------------------------ */
 #define MP_SIDES_HINT_LEFT       460
-#define MP_SIDES_HINT_TOP        126
+#define MP_SIDES_HINT_TOP        127
 #define MP_SIDES_HINT_SIZE        32
 #define MP_SIDES_HINT_MAX_PENS    32
 #define MP_SIDES_HINT_COUNT        3
@@ -8153,7 +8546,7 @@ static void mp_draw_printer_icon(void) {
     RectFill(rp, left - 1, top - 1,
              left + MP_PRINTER_ICON_SIZE, top + MP_PRINTER_ICON_SIZE);
 
-    if (!mp_printer_icon_valid)
+    if (!mp_printer_icon_valid || driver_pdf)
         return;
 
     /* Partial alpha is composited against pen 0, which is exactly the
@@ -9230,7 +9623,12 @@ static void perform_query_flow(struct Window *win, const char *ip_only, int port
     }
     int i, attempt;
     BOOL ok = FALSE;
+    char old_model[sizeof(printer_make_model)];
 
+    /* Every attempt starts by clearing the model name. A printer that is only
+     * switched off is still the same printer: put the name back below, or the
+     * next Save would write an empty MODEL=. */
+    strcpy(old_model, printer_make_model);
     mp_query_cancelled = FALSE;
 
     // A scan can fail an individual attempt for purely transient network
@@ -9301,6 +9699,10 @@ static void perform_query_flow(struct Window *win, const char *ip_only, int port
             custom_printf("Query cancelled");
         else
             custom_printf("Scan failed - please try Query again");
+        if (!printer_make_model[0]) {
+            strcpy(printer_make_model, old_model);
+            mp_update_model_display(win);
+        }
         /* query_printer_attributes() emptied the capability lists before
          * it tried to connect. When this endpoint has a cache (the usual
          * case: a saved printer that is simply switched off) put those
@@ -9358,8 +9760,13 @@ static void perform_query_flow_allocated(struct Window *win,
                                          const char *ip_only,
                                          int port_hint) {
     int response_size;
-    char *response = mp_alloc_query_response(&response_size);
+    char *response;
 
+    if (!mp_network_available) {
+        printf("No TCP/IP stack is running - only Print to PDF works\n");
+        return;
+    }
+    response = mp_alloc_query_response(&response_size);
     if (!response)
         return;
 
@@ -9923,6 +10330,8 @@ struct Gadget *createAllGadgets(struct Gadget **glistptr, void *vi, UWORD topbor
     ng.ng_VisualInfo = vi;
     ng.ng_Flags = NG_HIGHLABEL;
 
+    // Thirteen rows, 16 pixels apart: the window is exactly as tall as it was
+    // before the Print to PDF row, which matters on a 256-line Workbench.
     // Unit selector - which saved printer profile (ENV:MintPRINT/UnitN) is
     // being viewed/edited. Only Unit0 is what the driver actually prints
     // with; switching here reloads the rest of the form from that unit's
@@ -9961,9 +10370,55 @@ struct Gadget *createAllGadgets(struct Gadget **glistptr, void *vi, UWORD topbor
     }
     ng.ng_Flags = NG_HIGHLABEL;
 
+    // Print to PDF: makes this Unit a PDF "printer". The network gadgets
+    // below are greyed out while it is ticked - see mp_apply_pdf_mode().
+    ng.ng_LeftEdge = 10;
+    ng.ng_TopEdge = 19 + topborder;
+    ng.ng_Width = 26;
+    ng.ng_Height = 12;
+    ng.ng_GadgetText = (STRPTR)"Print to PDF";
+    ng.ng_GadgetID = GAD_PDF_ENABLE;
+    ng.ng_Flags = PLACETEXT_RIGHT;
+    gad = CreateGadget(CHECKBOX_KIND, gad, &ng,
+        GTCB_Checked, (ULONG)driver_pdf,
+        TAG_DONE);
+    if (!gad) {
+        printf("Failed to create Print to PDF checkbox\n");
+        return NULL;
+    }
+
+    ng.ng_LeftEdge = 232;
+    ng.ng_Width = 160;
+    ng.ng_GadgetText = (STRPTR)"Save in:";
+    ng.ng_GadgetID = GAD_PDF_DIR;
+    ng.ng_Flags = 0;
+    gad = CreateGadget(STRING_KIND, gad, &ng,
+        GTST_String, (ULONG)driver_pdf_dir,
+        GTST_MaxChars, sizeof(driver_pdf_dir) - 1,
+        GA_Disabled, (ULONG)(driver_pdf ? FALSE : TRUE),
+        TAG_DONE);
+    if (!gad) {
+        printf("Failed to create PDF drawer gadget\n");
+        return NULL;
+    }
+
+    ng.ng_LeftEdge = 400;
+    ng.ng_Width = 92;
+    ng.ng_GadgetText = (STRPTR)"_Choose...";
+    ng.ng_GadgetID = GAD_PDF_CHOOSE;
+    gad = CreateGadget(BUTTON_KIND, gad, &ng,
+        GT_Underscore, '_',
+        GA_Disabled, (ULONG)(driver_pdf ? FALSE : TRUE),
+        TAG_DONE);
+    if (!gad) {
+        printf("Failed to create PDF drawer chooser\n");
+        return NULL;
+    }
+    ng.ng_Flags = NG_HIGHLABEL;
+
     // IP string gadget
     ng.ng_LeftEdge = 144;
-    ng.ng_TopEdge = 21 + topborder;
+    ng.ng_TopEdge = 35 + topborder;
     ng.ng_Width = 248;
     ng.ng_Height = 12;
     /* Not "...IP/Host": both this field and the driver resolve it with
@@ -9990,7 +10445,7 @@ struct Gadget *createAllGadgets(struct Gadget **glistptr, void *vi, UWORD topbor
     ng.ng_LeftEdge = 400;
     ng.ng_Width = 92;
     ng.ng_Height = 12;
-    ng.ng_TopEdge = 39 + topborder;
+    ng.ng_TopEdge = 51 + topborder;
     ng.ng_GadgetText = (STRPTR)"_Query";
     ng.ng_GadgetID = GAD_QUERY_BUTTON;
     ng.ng_Flags = 0;
@@ -10006,13 +10461,14 @@ struct Gadget *createAllGadgets(struct Gadget **glistptr, void *vi, UWORD topbor
     // from the last successful Query for this unit. Not user-editable;
     // persisted via MODEL= in the unit's own config file on Save.
     ng.ng_LeftEdge = 128;
-    ng.ng_TopEdge = 39 + topborder;
+    ng.ng_TopEdge = 51 + topborder;
     ng.ng_Width = 264;
     ng.ng_Height = 12;
     ng.ng_GadgetText = (STRPTR)"Printer Model:";
     ng.ng_GadgetID = GAD_MODEL_DISPLAY;
     gad = CreateGadget(TEXT_KIND, gad, &ng,
-        GTTX_Text, (ULONG)printer_make_model,
+        GTTX_Text, (ULONG)(driver_pdf ?
+            "PDF files (no printer needed)" : printer_make_model),
         GTTX_Justification, GTJ_LEFT,
         TAG_DONE);
     if (!gad) {
@@ -10022,7 +10478,7 @@ struct Gadget *createAllGadgets(struct Gadget **glistptr, void *vi, UWORD topbor
 
     // Driver IPP path
     ng.ng_LeftEdge = 130;
-    ng.ng_TopEdge = 57 + topborder;
+    ng.ng_TopEdge = 67 + topborder;
     ng.ng_Width = 104;
     ng.ng_Height = 12;
     ng.ng_GadgetText = (STRPTR)"IPP _Path:";
@@ -10045,7 +10501,7 @@ struct Gadget *createAllGadgets(struct Gadget **glistptr, void *vi, UWORD topbor
     {
         UWORD row2_top = ng.ng_TopEdge;
         ng.ng_LeftEdge = 400;
-        ng.ng_TopEdge = 21 + topborder;
+        ng.ng_TopEdge = 35 + topborder;
         ng.ng_Width = 92;
         ng.ng_Height = 12;
         ng.ng_GadgetText = (STRPTR)"_Discover";
@@ -10070,7 +10526,7 @@ struct Gadget *createAllGadgets(struct Gadget **glistptr, void *vi, UWORD topbor
     // right edge (130+140=270) now sits well clear of the ink panel at
     // x=320 instead of crowding it at the old 310.
     ng.ng_LeftEdge = 135;
-    ng.ng_TopEdge = 78 + topborder;
+    ng.ng_TopEdge = 83 + topborder;
     ng.ng_Width = 140;
     ng.ng_Height = 12;
     ng.ng_GadgetText = (STRPTR)"Printer Engine:";
@@ -10090,7 +10546,7 @@ struct Gadget *createAllGadgets(struct Gadget **glistptr, void *vi, UWORD topbor
     // the stacked cycle gadgets stay visually aligned; Debug itself now
     // lives on the button row next to Save.
     ng.ng_LeftEdge = 135;
-    ng.ng_TopEdge = 95 + topborder;
+    ng.ng_TopEdge = 99 + topborder;
     ng.ng_Width = 140;
     ng.ng_Height = 12;
     ng.ng_GadgetText = (STRPTR)"Spooler:";
@@ -10108,7 +10564,7 @@ struct Gadget *createAllGadgets(struct Gadget **glistptr, void *vi, UWORD topbor
     // prettified labels ("A4 (Bypass Tray)") need far less room than the
     // raw IPP keywords ("iso_a4_210x297mm (by-pass-tray)") did.
     ng.ng_LeftEdge = 135;
-    ng.ng_TopEdge = 108 + topborder;
+    ng.ng_TopEdge = 115 + topborder;
     ng.ng_Width = 180;
     ng.ng_Height = 12;
     ng.ng_GadgetText = (STRPTR)"Media (Tray):";
@@ -10127,7 +10583,7 @@ struct Gadget *createAllGadgets(struct Gadget **glistptr, void *vi, UWORD topbor
 
     // Scaling dropdown
     ng.ng_LeftEdge = 135;
-    ng.ng_TopEdge = 126 + topborder;
+    ng.ng_TopEdge = 131 + topborder;
     ng.ng_Width = 150;
     ng.ng_Height = 12;
     ng.ng_GadgetText = (STRPTR)"Scaling:";
@@ -10140,7 +10596,7 @@ struct Gadget *createAllGadgets(struct Gadget **glistptr, void *vi, UWORD topbor
 
     // Quality dropdown
     ng.ng_LeftEdge = 135;
-    ng.ng_TopEdge = 144 + topborder;
+    ng.ng_TopEdge = 147 + topborder;
     ng.ng_Width = 150;
     ng.ng_Height = 12;
     ng.ng_GadgetText = (STRPTR)"Quality:";
@@ -10156,7 +10612,7 @@ struct Gadget *createAllGadgets(struct Gadget **glistptr, void *vi, UWORD topbor
     ng.ng_LeftEdge = 350;
     ng.ng_Width = 100;
     ng.ng_Height = 12;
-    ng.ng_TopEdge = 180 + topborder;
+    ng.ng_TopEdge = 179 + topborder;
     ng.ng_GadgetText = (STRPTR)"DPI:";
     ng.ng_GadgetID = GAD_RESOLUTION;
     gad = CreateGadget(CYCLE_KIND, gad, &ng,
@@ -10171,7 +10627,7 @@ struct Gadget *createAllGadgets(struct Gadget **glistptr, void *vi, UWORD topbor
 
     // Print Mode radio buttons
     ng.ng_LeftEdge = 135;
-    ng.ng_TopEdge = 162 + topborder;
+    ng.ng_TopEdge = 163 + topborder;
     ng.ng_Width = 150;
     ng.ng_Height = 12;
     ng.ng_GadgetText = (STRPTR)"Print Mode:";
@@ -10192,7 +10648,7 @@ struct Gadget *createAllGadgets(struct Gadget **glistptr, void *vi, UWORD topbor
     ng.ng_LeftEdge = 350;
     ng.ng_Width = 150;
     ng.ng_Height = 12;
-    ng.ng_TopEdge = 162 + topborder;
+    ng.ng_TopEdge = 163 + topborder;
     ng.ng_GadgetText = (STRPTR)"Sides:";
     ng.ng_GadgetID = GAD_SIDES;
     gad = CreateGadget(CYCLE_KIND, gad, &ng,
@@ -10207,7 +10663,7 @@ struct Gadget *createAllGadgets(struct Gadget **glistptr, void *vi, UWORD topbor
 
     // Test Print button
     ng.ng_LeftEdge = 10;
-    ng.ng_TopEdge = 198 + topborder;
+    ng.ng_TopEdge = 197 + topborder;
     ng.ng_Width = 90;
     ng.ng_Height = 12;
     ng.ng_GadgetText = (STRPTR)"_Test Print";
@@ -10250,7 +10706,7 @@ struct Gadget *createAllGadgets(struct Gadget **glistptr, void *vi, UWORD topbor
      * the developer-only Test Suite gadget is absent. */
     ng.ng_LeftEdge = 140;
 #endif
-    ng.ng_TopEdge = 198 + topborder;
+    ng.ng_TopEdge = 197 + topborder;
     ng.ng_Width = 90;
     ng.ng_Height = 12;
     ng.ng_GadgetText = NULL;
@@ -10271,7 +10727,7 @@ struct Gadget *createAllGadgets(struct Gadget **glistptr, void *vi, UWORD topbor
     ng.ng_LeftEdge = 270;
 #endif
     ng.ng_Width = 90;
-    ng.ng_TopEdge = 198 + topborder;
+    ng.ng_TopEdge = 197 + topborder;
     ng.ng_Height = 12;
     ng.ng_GadgetText = (STRPTR)"_Save";
     ng.ng_GadgetID = GAD_SAVE_BUTTON;
@@ -10286,7 +10742,7 @@ struct Gadget *createAllGadgets(struct Gadget **glistptr, void *vi, UWORD topbor
     // Exit button
     ng.ng_LeftEdge = 400;
     ng.ng_Width = 90;
-    ng.ng_TopEdge = 198 + topborder;
+    ng.ng_TopEdge = 197 + topborder;
     ng.ng_Height = 12;
     ng.ng_GadgetText = (STRPTR)"_Exit";
     ng.ng_GadgetID = GAD_EXIT_BUTTON;
@@ -10310,7 +10766,7 @@ struct Gadget *createAllGadgets(struct Gadget **glistptr, void *vi, UWORD topbor
     // entirely off-window, leaving what looks like an unlabelled
     // checkbox.
     ng.ng_LeftEdge = 10;
-    ng.ng_TopEdge = 180 + topborder;
+    ng.ng_TopEdge = 179 + topborder;
     ng.ng_Width = 160;
     ng.ng_Height = 12;
     ng.ng_GadgetText = (STRPTR)"Keep Jobs (HDD)";
@@ -10330,7 +10786,7 @@ struct Gadget *createAllGadgets(struct Gadget **glistptr, void *vi, UWORD topbor
     // non-modal: it returns immediately and process_window_events()'s
     // main loop drives it from then on, so both windows stay usable.
     ng.ng_LeftEdge = 175;
-    ng.ng_TopEdge = 180 + topborder;
+    ng.ng_TopEdge = 179 + topborder;
     ng.ng_Width = 130;
     ng.ng_Height = 12;
     ng.ng_Flags = 0;
@@ -10515,6 +10971,29 @@ void process_window_events(struct Window *win) {
                         }
                         break;
 
+                        case GAD_PDF_ENABLE:
+                            capture_driver_settings(win);
+                            driver_pdf = imsgCode ? TRUE : FALSE;
+                            custom_printf("CLEAR");
+                            mp_apply_pdf_mode(win, TRUE);
+                            break;
+
+                        case GAD_PDF_DIR:
+                        {
+                            char *dir = mp_string_gadget_value(gad);
+                            if (dir) {
+                                strncpy(driver_pdf_dir, dir,
+                                        sizeof(driver_pdf_dir) - 1);
+                                driver_pdf_dir[sizeof(driver_pdf_dir) - 1] = '\0';
+                                mp_pdf_dir_ok();
+                            }
+                        }
+                        break;
+
+                        case GAD_PDF_CHOOSE:
+                            mp_choose_pdf_dir(win);
+                            break;
+
                         case GAD_DEBUG:
                             driver_debug = imsgCode ? TRUE : FALSE;
                             break;
@@ -10679,6 +11158,10 @@ void process_window_events(struct Window *win) {
                             chosen_path[0] = '\0';
                             GT_RefreshWindow(win, NULL);
                             printf("CLEAR");
+                            if (!mp_network_available) {
+                                printf("No TCP/IP stack is running\n");
+                                break;
+                            }
 
                             found_count = discover_printers_on_lan(found, MAX_DISCOVERY_RESULTS);
 
@@ -10869,20 +11352,20 @@ static BOOL mp_open_tcp_stack(void) {
     return TRUE;
 }
 
-static void mp_show_tcp_stack_required(void) {
+/* Returns TRUE if the user wants to carry on without a network. */
+static BOOL mp_continue_without_tcp(void) {
     struct EasyStruct es;
 
     es.es_StructSize = sizeof(struct EasyStruct);
     es.es_Flags = 0;
     es.es_Title = (UBYTE *)"MintPrint Settings";
     es.es_TextFormat = (UBYTE *)
-        "MintPRINT needs a running TCP/IP stack.\n\n"
-        "bsdsocket.library V4 could not be opened, or it could not\n"
-        "create a socket. Start or install Roadshow, AmiTCP, Miami,\n"
-        "or another compatible TCP/IP stack, then run MintPRINT again.\n\n"
-        "No printer settings or driver files have been changed.";
-    es.es_GadgetFormat = (UBYTE *)"Exit";
-    EasyRequest(NULL, &es, NULL);
+        "No running TCP/IP stack was found.\n\n"
+        "Printing to a network printer needs one: Roadshow, AmiTCP,\n"
+        "Miami or another stack with bsdsocket.library V4.\n\n"
+        "Print to PDF works without a network.";
+    es.es_GadgetFormat = (UBYTE *)"Continue|Exit";
+    return EasyRequest(NULL, &es, NULL) ? TRUE : FALSE;
 }
 
 // Main function
@@ -10929,9 +11412,13 @@ int main(void) {
         return 1;
     }
 
-    if (!mp_open_tcp_stack()) {
-        printf("A working bsdsocket.library V4 TCP/IP stack is required\n");
-        mp_show_tcp_stack_required();
+    /* Needed before the network check: with a PDF profile active there is
+     * nothing to complain about. Both are repeated below, harmlessly. */
+    load_active_unit_index();
+    current_unit_index = active_unit_index;
+    load_driver_config();
+    mp_network_available = mp_open_tcp_stack();
+    if (!mp_network_available && !driver_pdf && !mp_continue_without_tcp()) {
         CloseLibrary(GadToolsBase);
         CloseLibrary((struct Library *)GfxBase);
         CloseLibrary((struct Library *)IntuitionBase);
@@ -11019,7 +11506,7 @@ int main(void) {
         WA_Width, 520,
         WA_MinWidth, 520,
         /* Keep the compact historical height. OUTPUT_TOP is positioned so
-         * the complete hand-drawn status box remains inside this 314px
+         * the complete hand-drawn status box remains inside this
          * RastPort, with no unused strip below it. */
         WA_InnerHeight, 314,
         WA_MinHeight, 314,
@@ -11082,7 +11569,9 @@ int main(void) {
     // Offer to install DEVS:Printers/MintPRINT if it is missing.
     check_and_offer_driver_install(window);
 
-    if (load_capability_cache_for_current_endpoint()) {
+    if (driver_pdf) {
+        mp_apply_pdf_mode(window, FALSE);
+    } else if (load_capability_cache_for_current_endpoint()) {
         apply_cached_capabilities(window);
         printf("Loaded cached printer capabilities\n");
     } else {
@@ -11100,7 +11589,7 @@ int main(void) {
      * Query flow as the button so port fallback, capability updates, cache
      * refresh and marker redraw behaviour stay in one place. A new/blank
      * install has an empty ip_buffer and deliberately does nothing here. */
-    if (ip_buffer[0]) {
+    if (ip_buffer[0] && !driver_pdf && mp_network_available) {
         char startup_ip[64];
         int startup_port = -1;
 

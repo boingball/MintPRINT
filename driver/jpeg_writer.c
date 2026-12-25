@@ -318,6 +318,73 @@ static int mp_encode_block(MPJpegEncoder *e, const short *samples,
     return 1;
 }
 
+/* The constant-block path above for a sample value already known. */
+static int mp_encode_constant_block(MPJpegEncoder *e, int value,
+                                    const unsigned char *qtable, int *dc_pred)
+{
+    int dc = mp_quantize_aan((long)value * 64L, (int)qtable[0],
+                             mp_fdct_aan_scale[0]);
+    int diff = dc - *dc_pred;
+
+    ++e->blocks_total;
+    ++e->blocks_constant;
+    *dc_pred = dc;
+    if (!mp_emit_dc(e, diff)) return 0;
+    return mp_emit_ac_symbol(e, 0, 0);
+}
+
+/* Whole-longword access to packed RGB rows. Any even address will do on every
+ * 68k; other hosts (the tests) get natural alignment. */
+typedef unsigned long __attribute__((__may_alias__)) mp_word;
+#ifdef __m68k__
+#define MP_WORD_ALIGNED(p) (((unsigned long)(p) & 1UL) == 0UL)
+#else
+#define MP_WORD_ALIGNED(p) \
+    (((unsigned long)(p) & (unsigned long)(sizeof(mp_word) - 1)) == 0UL)
+#endif
+#define MP_WORDS_PER_48 (48 / (int)sizeof(mp_word))
+
+/* TRUE when all 16x16 pixels of an MCU are pure white - most of a normal
+ * document. Checking 768 bytes as longwords, usually failing within the first
+ * few on anything else, replaces 256 RGB-to-luma and 64 chroma conversions. */
+static int mp_mcu_is_white(const unsigned char *p, unsigned long stride)
+{
+    int row, i;
+
+    for (row = 0; row < 16; ++row, p += stride) {
+        if (MP_WORD_ALIGNED(p)) {
+            const mp_word *w = (const mp_word *)p;
+            for (i = 0; i < MP_WORDS_PER_48; ++i)
+                if (w[i] != ~(mp_word)0) return 0;
+        } else {
+            for (i = 0; i < 48; ++i)
+                if (p[i] != 255) return 0;
+        }
+    }
+    return 1;
+}
+
+static void mp_copy_row(unsigned char *dst, const unsigned char *src,
+                        unsigned long bytes)
+{
+    if (MP_WORD_ALIGNED(dst) && MP_WORD_ALIGNED(src)) {
+        mp_word *d = (mp_word *)dst;
+        const mp_word *s = (const mp_word *)src;
+        unsigned long words = bytes / (unsigned long)sizeof(mp_word);
+
+        bytes -= words * (unsigned long)sizeof(mp_word);
+        while (words >= 4UL) {
+            d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; d[3] = s[3];
+            d += 4; s += 4;
+            words -= 4UL;
+        }
+        while (words--) *d++ = *s++;
+        dst = (unsigned char *)d;
+        src = (const unsigned char *)s;
+    }
+    while (bytes--) *dst++ = *src++;
+}
+
 static unsigned char mp_get_rgb(const MPJpegEncoder *e, int row,
                                 unsigned long x, int c)
 {
@@ -369,6 +436,17 @@ static int mp_encode_mcu_row(MPJpegEncoder *e)
          * MCUs, so the common benchmark/job never needs the slow path. */
         if (mx < full_mcus) {
             unsigned long base_x = mx * 16UL;
+
+            if (mp_mcu_is_white(e->scratch + base_x * 3UL, stride)) {
+                for (by = 0; by < 4; ++by)
+                    if (!mp_encode_constant_block(e, 127, mp_q_luma,
+                                                  &e->dc_y))
+                        return 0;
+                if (!mp_encode_constant_block(e, 0, mp_q_chroma, &e->dc_cb) ||
+                    !mp_encode_constant_block(e, 0, mp_q_chroma, &e->dc_cr))
+                    return 0;
+                continue;
+            }
 
             for (by = 0; by < 2; ++by) {
                 for (bx = 0; bx < 2; ++bx) {
@@ -597,13 +675,11 @@ int mp_jpeg_write_scanline(MPJpegEncoder *e, const unsigned char *rgb)
 {
     unsigned long row;
     unsigned long bytes;
-    unsigned long i;
 
     if (!e || e->failed || !rgb || e->rows_in >= e->height) return 0;
     row = e->rows_in & 15UL;
     bytes = e->width * 3UL;
-    for (i = 0; i < bytes; ++i)
-        e->scratch[row * bytes + i] = rgb[i];
+    mp_copy_row(e->scratch + row * bytes, rgb, bytes);
     ++e->rows_in;
     if ((e->rows_in & 15UL) == 0) {
         if (!mp_encode_mcu_row(e)) return 0;

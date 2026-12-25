@@ -62,6 +62,14 @@ void mp_spool_job_delete(CONST_STRPTR filename);
 BOOL mp_spool_job_open_unique(CONST_STRPTR candidate, char *resolved_out,
                               ULONG resolved_cap);
 
+/* Print to PDF: opens "<dir>/Print-YYYY-MM-DD-HHMMSS.pdf" as the current job
+ * file, never overwriting an existing one, and creates the drawer first if
+ * it is missing (a drawer in RAM: is gone after every reset). The name fits
+ * the 30 characters of an old FFS volume. The name used is copied to
+ * resolved_out. */
+BOOL mp_spool_pdf_open(const char *dir, char *resolved_out,
+                       ULONG resolved_cap);
+
 /* Writes a small status sidecar file - state (RENDERING/SUBMITTING/DONE/
  * FAILED) plus error detail, see driver_core.c's mp_spool_write_status()
  * - in one shot: open, write, close. Best-effort, like mp_spool_log()
