@@ -31,6 +31,7 @@ enum {
     MP_SPOOL_CMD_LOG = 1,
     MP_SPOOL_CMD_JOB_OPEN,
     MP_SPOOL_CMD_JOB_OPEN_UNIQUE,
+    MP_SPOOL_CMD_PDF_OPEN,
     MP_SPOOL_CMD_JOB_WRITE,
     MP_SPOOL_CMD_JOB_PATCH,
     MP_SPOOL_CMD_JOB_CLOSE,
@@ -68,6 +69,8 @@ struct MPSpoolMsg {
 static struct MsgPort *g_spool_port = NULL;
 static struct MsgPort *g_spool_startup_port = NULL;
 static struct Message g_spool_ready_msg;
+/* Too big for the spool Process's 8K stack; only used while it starts. */
+static struct MPConfig g_spool_startup_config;
 
 /* ------------------------------------------------------------------- *
  * Spool process body. Everything below this point up to mp_spool_entry
@@ -138,6 +141,47 @@ static void mp_spool_timestamp(char *out)
     out[8] = (char)('0' + (minute / 10) % 10); out[9] = (char)('0' + minute % 10);
     out[10] = (char)('0' + (second / 10) % 10); out[11] = (char)('0' + second % 10);
     out[12] = 0;
+}
+
+/* "<dir>[/]Print-YYYY-MM-DD-HHMMSS.pdf" - sorts by date in any lister. */
+static void mp_spool_pdf_name(const char *dir, char *dst, ULONG cap)
+{
+    static const char tail[] = "Print-20YY-MM-DD-HHMMSS.pdf";
+    /* Which mp_spool_timestamp() digit (DDMMYYHHMMSS) replaces each letter
+     * of the pattern above, in order. */
+    static const UBYTE order[12] = { 4, 5, 2, 3, 0, 1, 6, 7, 8, 9, 10, 11 };
+    char stamp[13];
+    ULONG i = 0, j, used = 0;
+
+    mp_spool_timestamp(stamp);
+    while (dir && dir[i] && i + 1 < cap) { dst[i] = dir[i]; ++i; }
+    if (i && dst[i - 1] != ':' && dst[i - 1] != '/' && i + 1 < cap)
+        dst[i++] = '/';
+    for (j = 0; tail[j] && i + 1 < cap; ++j, ++i)
+        dst[i] = (j > 7 && tail[j] >= 'A' && tail[j] <= 'Y') ?
+                 stamp[order[used++]] : tail[j];
+    dst[i] = 0;
+}
+
+/* Makes sure the drawer exists. One level only: a missing volume or parent
+ * is a mistake to report, not something to guess at. */
+static void mp_spool_make_drawer(const char *dir)
+{
+    char path[MP_SPOOL_UNIQUE_NAME_MAX];
+    ULONG len = 0;
+    BPTR lock;
+
+    while (dir && dir[len] && len + 1 < sizeof(path)) {
+        path[len] = dir[len];
+        ++len;
+    }
+    while (len && path[len - 1] == '/') --len;
+    path[len] = 0;
+    if (!len || path[len - 1] == ':') return;
+
+    lock = Lock((CONST_STRPTR)path, ACCESS_READ);
+    if (!lock) lock = CreateDir((CONST_STRPTR)path);
+    if (lock) UnLock(lock);
 }
 
 static void mp_spool_insert_suffix(const char *src, const char *suffix,
@@ -270,9 +314,15 @@ static LONG mp_spool_entry(void)
      * printer.device callback. Probe bsdsocket here so socket() is never
      * invoked from a potentially bare Task. If the probe fails, leave port
      * NULL; the normal startup handshake below wakes Init(), which then
-     * rejects the driver cleanly before raster generation starts. */
+     * rejects the driver cleanly before raster generation starts.
+     *
+     * A Print to PDF profile sends nothing, so it must work on a machine
+     * with no TCP/IP stack. If the user later switches to a network profile
+     * while this Process is still alive, the submission itself reports the
+     * missing stack. */
     port = NULL;
-    if (mp_ipp_socket_available())
+    mp_config_load(&g_spool_startup_config);
+    if (g_spool_startup_config.print_to_pdf || mp_ipp_socket_available())
         port = CreateMsgPort();
     if (port) {
         port->mp_Node.ln_Name = (char *)MP_SPOOL_PORT_NAME;
@@ -329,6 +379,25 @@ static LONG mp_spool_entry(void)
                     if (job_fh && m->out_buf)
                         mp_spool_copy_bounded(m->out_buf, m->out_cap,
                                               resolved);
+                    m->result = job_fh ? 0 : -1;
+                    break;
+                }
+
+                case MP_SPOOL_CMD_PDF_OPEN: {
+                    char name[MP_SPOOL_UNIQUE_NAME_MAX];
+                    char resolved[MP_SPOOL_UNIQUE_NAME_MAX];
+
+                    mp_spool_proc_close_job(&job_fh);
+                    mp_spool_make_drawer((const char *)m->filename);
+                    mp_spool_pdf_name((const char *)m->filename, name,
+                                      sizeof(name));
+                    if (mp_spool_proc_unique_name(name, resolved,
+                                                  sizeof(resolved))) {
+                        job_fh = Open((CONST_STRPTR)resolved, MODE_NEWFILE);
+                        if (job_fh)
+                            mp_spool_copy_bounded(m->out_buf, m->out_cap,
+                                                  resolved);
+                    }
                     m->result = job_fh ? 0 : -1;
                     break;
                 }
@@ -589,6 +658,19 @@ BOOL mp_spool_job_open_unique(CONST_STRPTR candidate, char *resolved_out,
     if (resolved_out && resolved_cap) resolved_out[0] = 0;
     m.cmd = MP_SPOOL_CMD_JOB_OPEN_UNIQUE;
     m.filename = candidate;
+    m.out_buf = resolved_out;
+    m.out_cap = resolved_cap;
+    return mp_spool_send(&m);
+}
+
+BOOL mp_spool_pdf_open(const char *dir, char *resolved_out,
+                       ULONG resolved_cap)
+{
+    struct MPSpoolMsg m;
+    if (!dir || !resolved_out || !resolved_cap) return FALSE;
+    resolved_out[0] = 0;
+    m.cmd = MP_SPOOL_CMD_PDF_OPEN;
+    m.filename = (CONST_STRPTR)dir;
     m.out_buf = resolved_out;
     m.out_cap = resolved_cap;
     return mp_spool_send(&m);

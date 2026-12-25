@@ -12,7 +12,36 @@ Keep the full version-by-version history here. The front page and Aminet
 readme should carry only a short summary of the latest version, with a link
 to this page; replace that summary when preparing the next release.
 
-[1.3.4](#134) | [1.3.3](#133) | [1.3.2](#132) | [1.3.1](#131) | [1.3.0](#130) | [1.2.7](#127) | [1.2.6](#126) | [1.2.5](#125) | [1.2.4](#124) | [1.2.3](#123) | [1.2.2](#122) | [1.2.1](#121) | [1.2.0](#120) | [1.1.0](#110) | [1.0.3b](#103b) | [1.0.3](#103) | [1.0.2](#102) | [1.0.0](#100)
+[1.4.0](#140) | [1.3.4](#134) | [1.3.3](#133) | [1.3.2](#132) | [1.3.1](#131) | [1.3.0](#130) | [1.2.7](#127) | [1.2.6](#126) | [1.2.5](#125) | [1.2.4](#124) | [1.2.3](#123) | [1.2.2](#122) | [1.2.1](#121) | [1.2.0](#120) | [1.1.0](#110) | [1.0.3b](#103b) | [1.0.3](#103) | [1.0.2](#102) | [1.0.0](#100)
+
+## 1.4.0
+
+MintPRINT 1.4.0 adds Print to PDF: print from any program and get a PDF file
+instead of paper, with no printer and no network needed.
+
+- **Print to PDF, per Unit.** Tick **Print to PDF** in MintPrint Settings and
+  that Unit saves PDF files in the **Save in** drawer. The network settings
+  are greyed out but kept, so unticking it brings the printer back. Use a
+  spare Unit to have a PDF printer beside the real one, and **Activate** to
+  switch between them.
+- **One file per print job,** with all its pages, named by date and time
+  (`Print-2026-12-25-143000.pdf`). Existing files are never overwritten. The
+  drawer is created if it is missing. A failed or cancelled job's incomplete
+  file is removed.
+- **Text stays text.** Jobs sent to `PRT:` become real, searchable PDF text
+  and very small files. Graphics pages are stored as JPEG at 300 or 600 DPI.
+- **No TCP/IP stack needed for PDF.** MintPrint Settings no longer refuses to
+  start without one; it explains what will not work and offers to continue.
+- **Faster JPEG and PDF pages.** Blank paper is recognised at once, and rows
+  are copied faster. A sample strip of a text-like page encoded about a third
+  quicker on an emulated 68030; the output is identical.
+- **A failed Query keeps the printer's name.** Saving after a Query of a
+  switched-off printer used to lose the make and model.
+- **Driver revision 41.20.** The version stamp in the 1.3.4 driver file still
+  said 41.18; it now matches the revision, so the installer's version check
+  sees this update.
+
+Tested in emulation on AmigaOS 3.2 (V44 driver) and 3.1 (classic driver).
 
 ## 1.3.4
 

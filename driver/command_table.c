@@ -31,6 +31,7 @@
 #include "jpeg_writer.h"
 #include "pwg_writer.h"
 #include "pdf_writer.h"
+#include "pdf_job.h"
 #include "postscript_writer.h"
 #include "urf_writer.h"
 #include "ipp_client.h"
@@ -1039,6 +1040,33 @@ done:
     return ok;
 }
 
+/* Print to PDF: one page of real Courier text. The same page geometry as
+ * the raster path (quarter-inch top margin, the pitch and spacing from
+ * Printer Preferences) expressed in points. Courier's advance is 0.6 of its
+ * size, so 120/cpi points gives exactly one character cell per column. */
+static BOOL mp_text_pdf_page(ULONG width, ULONG height, ULONG dpi,
+                             ULONG left_px, ULONG cpi, ULONG lpi,
+                             ULONG max_columns, const UBYTE *lines,
+                             const UBYTE *lengths, ULONG line_count)
+{
+    ULONG leading = 72UL / lpi;
+    ULONG i;
+
+    if (!mp_pdf_job_begin(&g_text_pdf, &g_text_config) ||
+        !mp_pdf_job_text_page(&g_text_pdf, (width * 72UL + dpi / 2UL) / dpi,
+                              (height * 72UL + dpi / 2UL) / dpi,
+                              (left_px * 72UL) / dpi,
+                              18UL + (leading * 4UL) / 5UL,
+                              1200UL / cpi, leading))
+        return FALSE;
+    for (i = 0; i < line_count; ++i) {
+        if (!mp_pdf_text_line(&g_text_pdf, lines + i * (max_columns + 1UL),
+                              (ULONG)lengths[i]))
+            return FALSE;
+    }
+    return mp_pdf_page_finish(&g_text_pdf) ? TRUE : FALSE;
+}
+
 static BOOL mp_text_print_document(void)
 {
     struct MPTextCursor cursor;
@@ -1151,7 +1179,14 @@ static BOOL mp_text_print_document(void)
         if (!line_count && !form_feed)
             break;
 
-        if (want_duplex) {
+        if (g_text_config.print_to_pdf) {
+            if (!mp_text_pdf_page(width, height, dpi, left_px, cpi, lpi,
+                                  max_columns, lines, lengths, line_count)) {
+                all_ok = FALSE;
+                break;
+            }
+            ++page_count;
+        } else if (want_duplex) {
             if (!mp_text_print_page_duplex(width, height, dpi, left_px,
                                            cell_width, line_height,
                                            glyph_height, max_columns,
@@ -1168,6 +1203,13 @@ static BOOL mp_text_print_document(void)
             all_ok = FALSE;
             break;
         }
+    }
+
+    if (g_text_config.print_to_pdf) {
+        if (!mp_pdf_job_end(&g_text_pdf, all_ok && page_count > 0))
+            all_ok = FALSE;
+        else
+            mp_text_log("MintPRINT: PRT text saved as PDF");
     }
 
     if (want_duplex) {

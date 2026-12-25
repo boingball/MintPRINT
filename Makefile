@@ -15,7 +15,7 @@ TEST_BUILD := build/tests
 RELEASE_DIR := release/MintPRINT
 RELEASETEST_DIR := release/MintPRINT-ReleaseTest
 
-.PHONY: all gui gui-test test check test-http test-dpi test-jpeg test-ipp-enum test-mdns test-postscript test-urf test-graphics-boundary driver driver31 driver-symbols driver-symbols31 release releasetest clean help
+.PHONY: all gui gui-test test check test-http test-dpi test-jpeg test-ipp-enum test-mdns test-postscript test-pdf test-urf test-graphics-boundary driver driver31 driver-symbols driver-symbols31 release releasetest clean help
 
 all: gui
 
@@ -31,6 +31,7 @@ help:
 	@echo "  make driver-symbols - show ABI symbols used by the driver"
 	@echo "  make driver-symbols31 - show ABI symbols used by the OS3.1 driver"
 	@echo "  make test-postscript - host-test and Ghostscript-validate the PostScript writer"
+	@echo "  make test-pdf - host-test and Ghostscript-validate Print to PDF files"
 	@echo "  make test-urf - run host-side Apple Raster (URF) writer tests"
 	@echo "  make test-graphics-boundary - host-test graphics FF/reset callbacks"
 	@echo "  make release  - build both drivers and the public GUI, stage one distributable"
@@ -120,6 +121,9 @@ $(DRIVER_BUILD)/pwg_writer.o: driver/pwg_writer.c driver/pwg_writer.h | $(DRIVER
 $(DRIVER_BUILD)/pdf_writer.o: driver/pdf_writer.c driver/pdf_writer.h driver/jpeg_writer.h | $(DRIVER_BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
+$(DRIVER_BUILD)/pdf_job.o: driver/pdf_job.c driver/pdf_job.h driver/pdf_writer.h driver/spool.h driver/config.h | $(DRIVER_BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
 $(DRIVER_BUILD)/postscript_writer.o: driver/postscript_writer.c driver/postscript_writer.h driver/jpeg_writer.h | $(DRIVER_BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
@@ -135,7 +139,7 @@ $(DRIVER_BUILD)/http_response.o: src/http_response.c src/http_response.h | $(DRI
 $(DRIVER_BUILD)/spool.o: driver/spool.c driver/spool.h | $(DRIVER_BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(DRIVER_OUT): $(DRIVER_BUILD)/printertag.o $(DRIVER_BUILD)/driver_core.o $(DRIVER_BUILD)/command_table.o $(DRIVER_BUILD)/config.o $(DRIVER_BUILD)/media_size.o $(DRIVER_BUILD)/jpeg_writer.o $(DRIVER_BUILD)/pwg_writer.o $(DRIVER_BUILD)/pdf_writer.o $(DRIVER_BUILD)/postscript_writer.o $(DRIVER_BUILD)/urf_writer.o $(DRIVER_BUILD)/ipp_client.o $(DRIVER_BUILD)/http_response.o $(DRIVER_BUILD)/spool.o
+$(DRIVER_OUT): $(DRIVER_BUILD)/printertag.o $(DRIVER_BUILD)/driver_core.o $(DRIVER_BUILD)/command_table.o $(DRIVER_BUILD)/config.o $(DRIVER_BUILD)/media_size.o $(DRIVER_BUILD)/jpeg_writer.o $(DRIVER_BUILD)/pwg_writer.o $(DRIVER_BUILD)/pdf_writer.o $(DRIVER_BUILD)/pdf_job.o $(DRIVER_BUILD)/postscript_writer.o $(DRIVER_BUILD)/urf_writer.o $(DRIVER_BUILD)/ipp_client.o $(DRIVER_BUILD)/http_response.o $(DRIVER_BUILD)/spool.o
 	$(CC) -m68000 -nostartfiles -Wl,-Map,$(DRIVER_BUILD)/MintPRINT.map \
 		-o $@ $^ -lamiga
 
@@ -159,7 +163,7 @@ $(DRIVER31_BUILD)/driver_core.o: driver/driver_core.c | $(DRIVER31_BUILD)
 $(DRIVER31_BUILD)/classic_render_shim.o: driver/classic_render_shim.c | $(DRIVER31_BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(DRIVER31_OUT): $(DRIVER31_BUILD)/printertag.o $(DRIVER31_BUILD)/classic_render_shim.o $(DRIVER31_BUILD)/driver_core.o $(DRIVER_BUILD)/command_table.o $(DRIVER_BUILD)/config.o $(DRIVER_BUILD)/media_size.o $(DRIVER_BUILD)/jpeg_writer.o $(DRIVER_BUILD)/pwg_writer.o $(DRIVER_BUILD)/pdf_writer.o $(DRIVER_BUILD)/postscript_writer.o $(DRIVER_BUILD)/urf_writer.o $(DRIVER_BUILD)/ipp_client.o $(DRIVER_BUILD)/http_response.o $(DRIVER_BUILD)/spool.o
+$(DRIVER31_OUT): $(DRIVER31_BUILD)/printertag.o $(DRIVER31_BUILD)/classic_render_shim.o $(DRIVER31_BUILD)/driver_core.o $(DRIVER_BUILD)/command_table.o $(DRIVER_BUILD)/config.o $(DRIVER_BUILD)/media_size.o $(DRIVER_BUILD)/jpeg_writer.o $(DRIVER_BUILD)/pwg_writer.o $(DRIVER_BUILD)/pdf_writer.o $(DRIVER_BUILD)/pdf_job.o $(DRIVER_BUILD)/postscript_writer.o $(DRIVER_BUILD)/urf_writer.o $(DRIVER_BUILD)/ipp_client.o $(DRIVER_BUILD)/http_response.o $(DRIVER_BUILD)/spool.o
 	$(CC) -m68000 -nostartfiles -Wl,-Map,$(DRIVER31_BUILD)/MintPRINT.map \
 		-o $@ $^ -lamiga
 
@@ -190,7 +194,7 @@ test-urf: | $(TEST_BUILD)
 # decoding, and the Ghostscript-validated PostScript writer, which needs
 # `gs` on PATH). This is what CI runs; it never touches the m68k cross
 # toolchain, so it needs no Amiga SDK to work.
-check: test test-http test-ipp-enum test-mdns test-postscript test-graphics-boundary
+check: test test-http test-ipp-enum test-mdns test-postscript test-pdf test-graphics-boundary
 
 # Compile the actual boundary callbacks with mocked Amiga I/O. No SDK,
 # printer connection or physical output is needed. Python uses stdlib only.
@@ -219,6 +223,18 @@ $(POSTSCRIPT_TEST): tests/test_postscript_writer.c driver/postscript_writer.c dr
 test-postscript: $(POSTSCRIPT_TEST)
 	$(POSTSCRIPT_TEST) $(POSTSCRIPT_TEST_PS)
 	gs -q -dNOPAUSE -dBATCH -sDEVICE=nullpage $(POSTSCRIPT_TEST_PS)
+
+PDF_TEST := $(TEST_BUILD)/test_pdf_writer
+PDF_TEST_PDF := $(TEST_BUILD)/test-print-to.pdf
+
+$(PDF_TEST): tests/test_pdf_writer.c driver/pdf_writer.c driver/pdf_writer.h driver/jpeg_writer.c driver/jpeg_writer.h | $(TEST_BUILD)
+	$(HOSTCC) -std=c89 -pedantic -Wall -Wextra -Werror -Idriver \
+		tests/test_pdf_writer.c driver/pdf_writer.c driver/jpeg_writer.c \
+		-o $@
+
+test-pdf: $(PDF_TEST)
+	$(PDF_TEST) $(PDF_TEST_PDF)
+	gs -q -dNOPAUSE -dBATCH -sDEVICE=nullpage $(PDF_TEST_PDF)
 
 ART_DIR := art
 

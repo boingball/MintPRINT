@@ -8,6 +8,7 @@
 #define MP_CONFIG_OPTION_MAX 64
 #define MP_CONFIG_ENGINE_MAX 16
 #define MP_CONFIG_CAPTURE_PATH_MAX 160
+#define MP_CONFIG_PDF_DIR_MAX 96
 
 #define MP_CONFIG_SOURCE_DEFAULTS 0
 #define MP_CONFIG_SOURCE_ENV      1
@@ -54,6 +55,12 @@ struct MPConfig {
      * normal ENV:/ENVARC: Unit0. capture_path is restricted to T:. */
     BOOL capture_only;
     char capture_path[MP_CONFIG_CAPTURE_PATH_MAX];
+    /* Print to PDF: this profile is not a network printer at all. Every
+     * print job becomes one PDF file in pdf_dir and nothing is sent
+     * anywhere, so no TCP/IP stack is needed either. Turning it on also
+     * selects the pdf engine and clears host/sides - see PDF=/PDF_DIR=. */
+    BOOL print_to_pdf;
+    char pdf_dir[MP_CONFIG_PDF_DIR_MAX];
     /* IPP media-*-margin values, in hundredths of a millimetre. */
     ULONG margin_left_100mm;
     ULONG margin_right_100mm;

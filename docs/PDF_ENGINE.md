@@ -12,6 +12,23 @@
   `driver/pdf_writer.c`.
 - `ENGINE=urf` - Apple Raster (`image/urf`), see `docs/URF_ENGINE.md`.
 
+## Print to PDF (saving files)
+
+`PDF=1` in a profile is separate from `ENGINE=pdf`: nothing is sent to a
+printer. The driver saves one PDF per print job in `PDF_DIR=` (default
+`RAM:`; MintPrint Settings writes `SYS:PDFs`), through `driver/pdf_job.c`.
+
+- A job runs from `DriverOpen` to `DriverClose`, so all its pages go in one
+  file, `Print-YYYY-MM-DD-HHMMSS.pdf`. A name in use gets a suffix.
+- The spool process opens the file and creates the last part of the path if
+  it is missing. It does not open `bsdsocket.library` for such a profile.
+- Graphics pages are JPEG images on a page of the true paper size.
+  `PRT:` text is written as real Courier text, not as an image.
+- A write error, a full disk or a cancelled job removes the incomplete file.
+- `HOST=`, `PATH=`, `ENGINE=` and `SIDES=` stay in the profile but are ignored.
+
+`make test-pdf` checks the writer and its cross-reference table on the host.
+
 ## Why PDF, and why it isn't a new image encoder
 
 Most modern network printers are IPP Everywhere or AirPrint certified and

@@ -31,6 +31,7 @@
 #include "jpeg_writer.h"
 #include "pwg_writer.h"
 #include "pdf_writer.h"
+#include "pdf_job.h"
 #include "postscript_writer.h"
 #include "urf_writer.h"
 #include "ipp_client.h"
@@ -55,7 +56,7 @@
  * MP_DRIVER_REV (the version half) only bumps for something that
  * warrants a new version number outright, not on every rebuild. */
 #define MP_DRIVER_REV 41
-#define MP_DRIVER_SUBREV 19
+#define MP_DRIVER_SUBREV 20
 
 struct ExecBase *SysBase = NULL;
 struct DosLibrary *DOSBase = NULL;
@@ -350,6 +351,21 @@ static BOOL mp_duplex_requested(void)
 {
     return (g_engine == MP_ENGINE_PWG || g_engine == MP_ENGINE_URF) &&
            g_config.sides[0] == 't';
+}
+
+/* Print to PDF: every page of the print request goes into one PDF file that
+ * stays on this machine. pdf_job.c owns that file; DriverClose() finishes it. */
+static BOOL mp_pdf_file_requested(void)
+{
+    return g_config.print_to_pdf && g_engine == MP_ENGINE_PDF;
+}
+
+/* One output document for the whole print request, completed at
+ * DriverClose(), rather than one per page: duplex, and Print to PDF. Both use
+ * g_duplex_page_count and g_duplex_job_failed for the document's state. */
+static BOOL mp_multipage_requested(void)
+{
+    return mp_duplex_requested() || mp_pdf_file_requested();
 }
 
 /* PWG Raster and URF are the only two engines whose page header declares a
@@ -746,7 +762,7 @@ static void mp_job_cleanup(void)
      * mp_spool_job_close() below expects. mp_page_finalize() always
      * clears g_deferred_encoder before opening that real file, so this
      * only skips mp_spool_job_close() while still mid-accumulation. */
-    if (g_job_open && !g_deferred_encoder) {
+    if (g_job_open && !g_deferred_encoder && !mp_pdf_file_requested()) {
         mp_spool_job_close();
     }
     g_job_open = FALSE;
@@ -772,6 +788,17 @@ static BOOL mp_open_real_job_file(void)
                 !mp_streq(g_config.spool, "RAM");
 
     g_job_status_path[0] = 0;
+
+    if (mp_pdf_file_requested()) {
+        g_job_open = mp_pdf_job_begin(&g_pdf, &g_config);
+        if (!g_job_open) {
+            mp_log_text("Print to PDF: could not create the file in");
+            mp_log_text(g_config.pdf_dir);
+            mp_job_cleanup();
+            return FALSE;
+        }
+        return TRUE;
+    }
 
     if (track) {
         char resolved[MP_SPOOL_PATH_MAX];
@@ -812,6 +839,18 @@ static BOOL mp_open_real_job_file(void)
     return TRUE;
 }
 
+static BOOL mp_pdf_page_start(ULONG width, ULONG height)
+{
+    if (mp_pdf_file_requested())
+        return mp_pdf_job_image_page(&g_pdf, &g_config, width, height,
+                                     (g_current_special & SPECIAL_CENTER) ?
+                                     TRUE : FALSE,
+                                     g_pdf_scratch, g_pdf_scratch_bytes);
+    return mp_pdf_begin(&g_pdf, width, height, g_config.resolution,
+                        g_pdf_scratch, g_pdf_scratch_bytes,
+                        mp_job_file_write, NULL) ? TRUE : FALSE;
+}
+
 static BOOL mp_job_begin(ULONG width, ULONG height)
 {
     ULONG need;
@@ -823,7 +862,11 @@ static BOOL mp_job_begin(ULONG width, ULONG height)
     LONG feed = 1;
 
     g_engine = mp_detect_engine(&g_config);
-    append_duplex_page = mp_duplex_requested() && g_job_open &&
+    if (mp_pdf_file_requested() && g_duplex_job_failed) {
+        mp_log_text("Print to PDF: page refused, an earlier page failed");
+        return FALSE;
+    }
+    append_duplex_page = mp_multipage_requested() && g_job_open &&
                          g_duplex_page_count > 0 &&
                          !g_duplex_job_failed;
     if (append_duplex_page)
@@ -832,10 +875,7 @@ static BOOL mp_job_begin(ULONG width, ULONG height)
         /* mp_job_cleanup() resets g_deferred_encoder to FALSE (a fresh
          * page/job has no opinion yet) - compute this call's own value
          * AFTER it runs, not before, or it would be clobbered right back
-         * to FALSE here. append_duplex_page never applies to a deferred
-         * engine anyway (mp_duplex_requested() is already FALSE for
-         * JPEG/PDF/PostScript), so this ordering only matters for the one
-         * branch that actually needs it. */
+         * to FALSE here. */
         mp_job_cleanup();
         g_job_file_bytes = 0;
     }
@@ -983,12 +1023,11 @@ static BOOL mp_job_begin(ULONG width, ULONG height)
          * g_job_open becomes TRUE against the accumulation file instead,
          * so every other row-writing function in this file keeps working
          * exactly as it already does for every other engine (see
-         * g_deferred_encoder's own comment at its declaration). Not
-         * reached for an append_duplex_page continuation: deferred mode
-         * never applies to a duplex-requesting engine (JPEG/PDF/
-         * PostScript can't declare duplex - mp_duplex_requested()), and
-         * this is always a fresh page for the ones that do enter it. */
-        if (!g_job_open) {
+         * g_deferred_encoder's own comment at its declaration). For an
+         * append_duplex_page continuation g_job_open is already TRUE for
+         * the document itself (Print to PDF - the only multi-page engine
+         * that defers), and this page still needs its own buffer file. */
+        if (!g_job_open || append_duplex_page) {
             g_deferred_aux_open = mp_spool_aux_open(
                 (CONST_STRPTR)g_job_file_accum);
             g_job_open = g_deferred_aux_open;
@@ -1051,9 +1090,7 @@ static BOOL mp_job_begin(ULONG width, ULONG height)
             break;
         }
         case MP_ENGINE_PDF:
-            if (!mp_pdf_begin(&g_pdf, width, height, g_config.resolution,
-                              g_pdf_scratch,
-                              g_pdf_scratch_bytes, mp_job_file_write, NULL)) {
+            if (!mp_pdf_page_start(width, height)) {
                 mp_log_text("PDF encoder begin failed");
                 g_job_failed = TRUE;
                 mp_job_cleanup();
@@ -1321,7 +1358,7 @@ static BOOL mp_job_write_row(struct PrtInfo *pi, ULONG row_number)
                              (LONG)row_number, (LONG)g_job_rows_written,
                              (LONG)g_page_height);
                     g_job_failed = TRUE;
-                    if (mp_duplex_requested()) g_duplex_job_failed = TRUE;
+                    if (mp_multipage_requested()) g_duplex_job_failed = TRUE;
                     return FALSE;
                 }
                 break;
@@ -1349,7 +1386,7 @@ static BOOL mp_job_write_row(struct PrtInfo *pi, ULONG row_number)
                              (LONG)row_number, (LONG)g_job_rows_written,
                              (LONG)g_page_height);
                     g_job_failed = TRUE;
-                    if (mp_duplex_requested()) g_duplex_job_failed = TRUE;
+                    if (mp_multipage_requested()) g_duplex_job_failed = TRUE;
                     return FALSE;
                 }
                 break;
@@ -1381,7 +1418,11 @@ static BOOL mp_job_finish(ULONG expected_rows)
     if (!g_job_failed && g_job_open && g_job_rows_written == expected_rows) {
         switch (g_engine) {
             case MP_ENGINE_PWG: ok = mp_pwg_finish(&g_pwg) ? TRUE : FALSE; break;
-            case MP_ENGINE_PDF: ok = mp_pdf_finish(&g_pdf) ? TRUE : FALSE; break;
+            case MP_ENGINE_PDF: 
+                ok = (mp_pdf_file_requested() ? mp_pdf_page_finish(&g_pdf)
+                                              : mp_pdf_finish(&g_pdf)) ?
+                     TRUE : FALSE;
+                break;
             case MP_ENGINE_POSTSCRIPT:
                 ok = mp_postscript_finish(&g_postscript) ? TRUE : FALSE;
                 break;
@@ -1413,7 +1454,7 @@ static BOOL mp_job_finish(ULONG expected_rows)
     if (!ok)
         mp_write_job_status("FAILED", NULL);
 
-    if (ok && mp_duplex_requested())
+    if (ok && mp_multipage_requested())
         mp_job_release_buffers();
     else
         mp_job_cleanup();
@@ -1599,7 +1640,7 @@ static LONG mp_page_submit_and_track(ULONG rows_for_streak)
     CONST_STRPTR fname = mp_job_filename();
     CONST_STRPTR fmt = mp_document_format();
 
-    if (mp_duplex_requested()) {
+    if (mp_multipage_requested()) {
         ++g_duplex_page_count;
         ipp_rc = 0;
         result.error = 0;
@@ -1607,7 +1648,7 @@ static LONG mp_page_submit_and_track(ULONG rows_for_streak)
         result.ipp_status = 0;
         result.document_bytes = g_job_file_bytes;
         result.document_bytes_sent = 0;
-        mp_log_3("Duplex page queued pages/rows/bytes",
+        mp_log_3("Multi-page document page queued pages/rows/bytes",
                  (LONG)g_duplex_page_count, (LONG)rows_for_streak,
                  (LONG)g_job_file_bytes);
     } else if (g_config.capture_only) {
@@ -1649,7 +1690,7 @@ static LONG mp_page_submit_and_track(ULONG rows_for_streak)
      * inspected/retried, but removes a successful document and sidecar just
      * as the historical RAM path removed its fixed output file. */
     if (!g_config.capture_only && !g_config.debug &&
-        !mp_duplex_requested()) {
+        !mp_multipage_requested()) {
         if (mp_ram_spool_selected()) {
             if (ipp_rc == 0) {
                 mp_spool_job_delete(fname);
@@ -1763,9 +1804,7 @@ static BOOL mp_deferred_finalize(ULONG width, ULONG content_rows,
 
     switch (g_engine) {
         case MP_ENGINE_PDF:
-            if (!mp_pdf_begin(&g_pdf, width, final_height,
-                              g_config.resolution, g_pdf_scratch,
-                              g_pdf_scratch_bytes, mp_job_file_write, NULL)) {
+            if (!mp_pdf_page_start(width, final_height)) {
                 mp_log_text("Deferred PDF encoder begin failed");
                 g_job_failed = TRUE;
                 return FALSE;
@@ -1931,7 +1970,7 @@ static BOOL mp_page_finalize(void)
 
     job_ok = mp_job_finish(g_accum_height);
     if (!job_ok) {
-        if (mp_duplex_requested()) g_duplex_job_failed = TRUE;
+        if (mp_multipage_requested()) g_duplex_job_failed = TRUE;
         return FALSE;
     }
     if (mp_duplex_requested() && g_accum_height > g_duplex_max_page_height)
@@ -1955,7 +1994,7 @@ VOID MintPRINTGraphicsFormFeed(void)
                  (LONG)g_page_target_height);
         if (!mp_page_finalize()) {
             g_graphics_boundary_failed = TRUE;
-            if (mp_duplex_requested()) g_duplex_job_failed = TRUE;
+            if (mp_multipage_requested()) g_duplex_job_failed = TRUE;
             mp_log_text("Explicit graphics page boundary failed; further dumps refused until Close/Open");
         }
     }
@@ -2011,7 +2050,7 @@ static BOOL mp_begin_split_page(ULONG width, ULONG remaining_height)
         encoder_height = media_height;
 
     if (!mp_job_begin(width, encoder_height)) {
-        if (mp_duplex_requested()) g_duplex_job_failed = TRUE;
+        if (mp_multipage_requested()) g_duplex_job_failed = TRUE;
         return FALSE;
     }
 
@@ -2143,6 +2182,7 @@ int PRT_STDARGS DriverOpen(struct IORequest *ior)
     g_strip_current_band_short = FALSE;
     g_split_pending = FALSE;
     g_split_at_row = 0;
+    g_job_failed = FALSE;
     g_duplex_job_failed = FALSE;
     g_duplex_page_count = 0;
     g_duplex_max_page_height = 0;
@@ -2183,6 +2223,22 @@ VOID PRT_STDARGS DriverClose(struct IORequest *ior)
      * print request ends normally - finalize and submit it rather than
      * silently discarding its last (possibly only) bands. */
     if (g_page_pending) mp_page_finalize();
+
+    if (mp_pdf_file_requested()) {
+        /* A cancelled or failed print must not leave something that looks
+         * like a finished document. With no pages this does nothing. */
+        if (mp_pdf_job_end(&g_pdf, g_duplex_page_count > 0 &&
+                                   !g_duplex_job_failed && !g_job_failed)) {
+            mp_log_3("Print to PDF saved pages/bytes",
+                     (LONG)g_duplex_page_count, (LONG)g_pdf.file_offset, 0);
+            mp_log_text(mp_pdf_job_filename());
+        } else if (g_duplex_page_count > 0 || g_duplex_job_failed) {
+            mp_log_text("Print to PDF failed; incomplete file removed");
+        }
+        mp_job_cleanup();
+        mp_log_text("Close");
+        return;
+    }
 
     /* Duplex pages have been appended to one multi-page PWG Raster or URF
      * stream. Close the local file before reopening it for the one normal
@@ -2676,7 +2732,7 @@ LONG PRT_STDARGS Render(LONG ct, LONG x, LONG y, LONG status, ...)
                 }
             }
             if (!mp_job_begin(g_page_width, encoder_height)) {
-                if (mp_duplex_requested()) g_duplex_job_failed = TRUE;
+                if (mp_multipage_requested()) g_duplex_job_failed = TRUE;
                 return PDERR_BUFFERMEMORY;
             }
 
@@ -2688,7 +2744,7 @@ LONG PRT_STDARGS Render(LONG ct, LONG x, LONG y, LONG status, ...)
             if (leading_height > 0) {
                 if (!mp_job_pad_page(leading_height)) {
                     g_leading_aux_height = 0;
-                    if (mp_duplex_requested()) g_duplex_job_failed = TRUE;
+                    if (mp_multipage_requested()) g_duplex_job_failed = TRUE;
                     return PDERR_BUFFERMEMORY;
                 }
                 mp_log_3("Restored leading whitespace rows/pending/pageHeight",
@@ -2745,7 +2801,7 @@ LONG PRT_STDARGS Render(LONG ct, LONG x, LONG y, LONG status, ...)
                 if (g_job_failed || g_job_rows_written != g_accum_height ||
                     !mp_page_finalize()) {
                     g_job_failed = TRUE;
-                    if (mp_duplex_requested()) g_duplex_job_failed = TRUE;
+                    if (mp_multipage_requested()) g_duplex_job_failed = TRUE;
                     return PDERR_CANCEL;
                 }
                 if (!mp_begin_split_page(split_width, remaining))

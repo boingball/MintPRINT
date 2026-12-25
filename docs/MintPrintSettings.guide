@@ -1,5 +1,5 @@
 @database MintPrintSettings.guide
-@$VER: MintPrintSettings.guide 1.3.1 (03.09.2026)
+@$VER: MintPrintSettings.guide 1.4.0 (25.12.2026)
 @author "MintPRINT project (boingball)"
 @(c) "Copyright (c) 2026 Darren Banfi (boingball). MIT License."
 @width 74
@@ -34,6 +34,7 @@ Topics:
     @{" Duplex (Sides) "         LINK "Duplex"}
     @{" Scaling and Quality "    LINK "ScalingQuality"}
     @{" Multiple printers (Units) " LINK "Units"}
+    @{" Print to PDF "           LINK "PrintToPDF"}
     @{" Installing the driver "  LINK "DriverInstall"}
     @{" Why two driver builds? "  LINK "TwoDrivers"}
     @{" AmigaOS 2.x compatibility " LINK "OS2Compatibility"}
@@ -304,6 +305,37 @@ writes that Unit's settings to the Active profile and records it as the
 active Unit. Unit0 and every other saved profile remain unchanged. Saving
 the active Unit also updates the Active profile. Older installations
 without Active fall back to their existing Unit0 configuration.
+
+@{" Back to Contents " LINK "Main"}
+@endnode
+
+@node PrintToPDF "Print to PDF"
+@toc Main
+                               Print to PDF
+                               ------------
+
+MintPRINT can save what you print as a PDF file instead of sending it
+to a printer. No printer and no TCP/IP stack are needed.
+
+    1. Choose a spare Unit, so your real printer keeps its own.
+    2. Tick "Print to PDF". The network settings are greyed out.
+    3. Set "Save in" to the drawer for the files, or click Choose...
+    4. Click Save, then Activate.
+
+Every program that prints now makes a PDF. Each print job is one file
+with all its pages, named by date and time, for example:
+
+    Print-2026-12-25-143000.pdf
+
+Existing files are never overwritten. To print on paper again, select
+your printer's Unit and click Activate.
+
+Media sets the page size, and DPI how fine graphics are. 600 DPI takes
+about four times as long as 300. Plain text sent to PRT: stays real
+text: it is quick, small, and can be searched and copied.
+
+If the disk fills up or the job is cancelled, the unfinished file is
+removed.
 
 @{" Back to Contents " LINK "Main"}
 @endnode
