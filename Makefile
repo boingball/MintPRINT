@@ -15,7 +15,7 @@ TEST_BUILD := build/tests
 RELEASE_DIR := release/MintPRINT
 RELEASETEST_DIR := release/MintPRINT-ReleaseTest
 
-.PHONY: all gui gui-test test check test-http test-dpi test-jpeg test-ipp-enum test-mdns test-postscript test-pdf test-urf test-graphics-boundary driver driver31 driver-symbols driver-symbols31 release releasetest clean help
+.PHONY: all gui gui-test test check test-http test-dpi test-jpeg test-font test-ipp-enum test-mdns test-postscript test-pdf test-urf test-graphics-boundary driver driver31 driver-symbols driver-symbols31 release releasetest clean help
 
 all: gui
 
@@ -32,6 +32,7 @@ help:
 	@echo "  make driver-symbols31 - show ABI symbols used by the OS3.1 driver"
 	@echo "  make test-postscript - host-test and Ghostscript-validate the PostScript writer"
 	@echo "  make test-pdf - host-test and Ghostscript-validate Print to PDF files"
+	@echo "  make test-font - host-test the letters text is printed with"
 	@echo "  make test-urf - run host-side Apple Raster (URF) writer tests"
 	@echo "  make test-graphics-boundary - host-test graphics FF/reset callbacks"
 	@echo "  make release  - build both drivers and the public GUI, stage one distributable"
@@ -110,6 +111,12 @@ $(DRIVER_BUILD)/driver_core.o: driver/driver_core.c $(DRIVER_HEADERS) | $(DRIVER
 $(DRIVER_BUILD)/command_table.o: driver/command_table.c $(DRIVER_HEADERS) | $(DRIVER_BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
+$(DRIVER_BUILD)/text_font.o: driver/text_font.c $(DRIVER_HEADERS) | $(DRIVER_BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(DRIVER_BUILD)/text_font_data.o: driver/text_font_data.c $(DRIVER_HEADERS) | $(DRIVER_BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
 $(DRIVER_BUILD)/config.o: driver/config.c $(DRIVER_HEADERS) | $(DRIVER_BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
@@ -143,7 +150,7 @@ $(DRIVER_BUILD)/http_response.o: src/http_response.c $(DRIVER_HEADERS) | $(DRIVE
 $(DRIVER_BUILD)/spool.o: driver/spool.c $(DRIVER_HEADERS) | $(DRIVER_BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(DRIVER_OUT): $(DRIVER_BUILD)/printertag.o $(DRIVER_BUILD)/driver_core.o $(DRIVER_BUILD)/command_table.o $(DRIVER_BUILD)/config.o $(DRIVER_BUILD)/media_size.o $(DRIVER_BUILD)/jpeg_writer.o $(DRIVER_BUILD)/pwg_writer.o $(DRIVER_BUILD)/pdf_writer.o $(DRIVER_BUILD)/pdf_job.o $(DRIVER_BUILD)/postscript_writer.o $(DRIVER_BUILD)/urf_writer.o $(DRIVER_BUILD)/ipp_client.o $(DRIVER_BUILD)/http_response.o $(DRIVER_BUILD)/spool.o
+$(DRIVER_OUT): $(DRIVER_BUILD)/printertag.o $(DRIVER_BUILD)/driver_core.o $(DRIVER_BUILD)/command_table.o $(DRIVER_BUILD)/text_font.o $(DRIVER_BUILD)/text_font_data.o $(DRIVER_BUILD)/config.o $(DRIVER_BUILD)/media_size.o $(DRIVER_BUILD)/jpeg_writer.o $(DRIVER_BUILD)/pwg_writer.o $(DRIVER_BUILD)/pdf_writer.o $(DRIVER_BUILD)/pdf_job.o $(DRIVER_BUILD)/postscript_writer.o $(DRIVER_BUILD)/urf_writer.o $(DRIVER_BUILD)/ipp_client.o $(DRIVER_BUILD)/http_response.o $(DRIVER_BUILD)/spool.o
 	$(CC) -m68000 -nostartfiles -Wl,-Map,$(DRIVER_BUILD)/MintPRINT.map \
 		-o $@ $^ -lamiga
 
@@ -167,7 +174,7 @@ $(DRIVER31_BUILD)/driver_core.o: driver/driver_core.c $(DRIVER_HEADERS) | $(DRIV
 $(DRIVER31_BUILD)/classic_render_shim.o: driver/classic_render_shim.c $(DRIVER_HEADERS) | $(DRIVER31_BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(DRIVER31_OUT): $(DRIVER31_BUILD)/printertag.o $(DRIVER31_BUILD)/classic_render_shim.o $(DRIVER31_BUILD)/driver_core.o $(DRIVER_BUILD)/command_table.o $(DRIVER_BUILD)/config.o $(DRIVER_BUILD)/media_size.o $(DRIVER_BUILD)/jpeg_writer.o $(DRIVER_BUILD)/pwg_writer.o $(DRIVER_BUILD)/pdf_writer.o $(DRIVER_BUILD)/pdf_job.o $(DRIVER_BUILD)/postscript_writer.o $(DRIVER_BUILD)/urf_writer.o $(DRIVER_BUILD)/ipp_client.o $(DRIVER_BUILD)/http_response.o $(DRIVER_BUILD)/spool.o
+$(DRIVER31_OUT): $(DRIVER31_BUILD)/printertag.o $(DRIVER31_BUILD)/classic_render_shim.o $(DRIVER31_BUILD)/driver_core.o $(DRIVER_BUILD)/command_table.o $(DRIVER_BUILD)/text_font.o $(DRIVER_BUILD)/text_font_data.o $(DRIVER_BUILD)/config.o $(DRIVER_BUILD)/media_size.o $(DRIVER_BUILD)/jpeg_writer.o $(DRIVER_BUILD)/pwg_writer.o $(DRIVER_BUILD)/pdf_writer.o $(DRIVER_BUILD)/pdf_job.o $(DRIVER_BUILD)/postscript_writer.o $(DRIVER_BUILD)/urf_writer.o $(DRIVER_BUILD)/ipp_client.o $(DRIVER_BUILD)/http_response.o $(DRIVER_BUILD)/spool.o
 	$(CC) -m68000 -nostartfiles -Wl,-Map,$(DRIVER31_BUILD)/MintPRINT.map \
 		-o $@ $^ -lamiga
 
@@ -182,7 +189,7 @@ driver-symbols31: $(DRIVER31_BUILD)/driver_core.o $(DRIVER31_BUILD)/classic_rend
 	$(NM) $(DRIVER31_BUILD)/classic_render_shim.o | grep -E '(_Render|_MintPRINT_RenderCore)' || true
 	$(NM) $(DRIVER_BUILD)/command_table.o | grep -E '_CommandTable' || true
 
-test: test-dpi test-jpeg test-urf | $(TEST_BUILD)
+test: test-dpi test-jpeg test-font test-urf | $(TEST_BUILD)
 	$(HOSTCC) -std=c89 -Wall -Wextra -Werror -Idriver \
 		tests/test_media_size.c driver/media_size.c driver/pwg_writer.c \
 		-o $(TEST_BUILD)/test_media_size
@@ -228,6 +235,12 @@ test-postscript: $(POSTSCRIPT_TEST)
 	$(POSTSCRIPT_TEST) $(POSTSCRIPT_TEST_PS)
 	gs -q -dNOPAUSE -dBATCH -sDEVICE=nullpage $(POSTSCRIPT_TEST_PS)
 
+test-font: | $(TEST_BUILD)
+	$(HOSTCC) -O2 -std=c89 -pedantic -Wall -Wextra -Werror -Idriver \
+		tests/test_text_font.c driver/text_font.c driver/text_font_data.c \
+		driver/pwg_writer.c driver/urf_writer.c -o $(TEST_BUILD)/test_text_font
+	$(TEST_BUILD)/test_text_font
+
 PDF_TEST := $(TEST_BUILD)/test_pdf_writer
 PDF_TEST_PDF := $(TEST_BUILD)/test-print-to.pdf
 
@@ -260,6 +273,7 @@ release: gui driver driver31
 	mkdir -p $(RELEASE_DIR)
 	cp MintPrintSettings $(RELEASE_DIR)/
 	cp docs/MintPrintSettings.guide $(RELEASE_DIR)/
+	cp docs/FONT-LICENSE.txt $(RELEASE_DIR)/
 	mkdir -p $(RELEASE_DIR)/Art
 	cp $(ART_DIR)/single.iff $(ART_DIR)/longside.iff $(ART_DIR)/shortside.iff $(RELEASE_DIR)/Art/
 	mkdir -p $(RELEASE_DIR)/Drivers/MintPRINT-V44 $(RELEASE_DIR)/Drivers/MintPRINT-OS31

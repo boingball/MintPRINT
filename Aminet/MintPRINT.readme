@@ -2,7 +2,7 @@ Short:        IPP/AirPrint driver and setup tool
 Author:       Darren Banfi (boingball)
 Uploader:     boingball@gmail.com
 Type:         driver/print
-Version:      1.4.1
+Version:      1.4.2
 Requires:     68000+; AmigaOS 2.04+; TCP/IP stack providing bsdsocket.library
 Architecture: m68k-amigaos >= 2.04
 
@@ -227,6 +227,21 @@ relevant fixes, allowing MintPRINT's implementation to be compared against
 AmiAirPrint, and helping identify gaps in classic application and printer
 compatibility.
 
+The letters of printed text are DejaVu Sans Mono, (c) Bitstream, Inc.; DejaVu
+changes are in the public domain. Their licence is in FONT-LICENSE.txt.
+
+What's new in 1.4.2
+-------------------
+
+  - Printed text has smooth letters, drawn at the printer's own resolution,
+    instead of an enlarged 8x8 screen font. Nothing to install.
+  - Bold, italic and underline are printed when a program asks for them.
+  - Text prints faster again: a page as JPEG takes 12 seconds on a 68030
+    instead of 20 (measured in emulation).
+  - No more empty line after a line that just fits, or empty page after a
+    full one.
+  - Driver revision 41.22.
+
 What's new in 1.4.1
 -------------------
 
@@ -239,18 +254,6 @@ What's new in 1.4.1
   - A printer that answers too slowly can no longer hold up a program for
     good: MintPRINT gives up two minutes after the page was sent.
   - Driver revision 41.21.
-
-What's new in 1.4.0
--------------------
-
-  - Print to PDF: tick one box in MintPrint Settings and a Unit saves PDF
-    files in a drawer you choose, instead of printing on paper. One file per
-    print job. No printer or TCP/IP stack is needed for this.
-  - Text printed through PRT: stays real, searchable text in the PDF.
-  - Faster JPEG and PDF pages wherever the paper is blank.
-  - MintPrint Settings now starts without a TCP/IP stack.
-  - Saving after a failed Query no longer loses the printer's name.
-  - Driver revision 41.20.
 
 Full release history and technical details (all documented versions):
 

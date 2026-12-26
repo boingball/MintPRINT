@@ -59,6 +59,17 @@ static void text_page(MPPdfEncoder *e)
     for (i = 0; i < 4; ++i)
         need(mp_pdf_text_line(e, (const unsigned char *)lines[i],
                               (unsigned long)strlen(lines[i])), "text line");
+    {
+        static const char words[] = "plain bold (slanted) both under";
+        unsigned char styles[sizeof(words)];
+        memset(styles, 0, sizeof(styles));
+        memset(styles + 6, 1, 4);
+        memset(styles + 11, 2, 9);
+        memset(styles + 21, 3 | 4, 4);
+        memset(styles + 26, 4, 5);
+        need(mp_pdf_text_styled_line(e, (const unsigned char *)words, styles,
+                                     sizeof(words) - 1), "styled line");
+    }
     need(mp_pdf_page_finish(e), "text finish");
 }
 

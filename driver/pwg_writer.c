@@ -10,6 +10,7 @@
  */
 
 #include "pwg_writer.h"
+#include "bits_row.h"
 
 static int mp_pwg_raw(MPPwgEncoder *e, const unsigned char *p, unsigned long n)
 {
@@ -90,6 +91,28 @@ void mp_pwg_reverse_rgb_row(unsigned char *rgb, unsigned long width)
         ++left;
         --right;
     }
+}
+
+void mp_pwg_reverse_bits_row(unsigned char *out, const unsigned char *bits,
+                             unsigned long width)
+{
+    unsigned long bytes = (width + 7UL) >> 3, i;
+    unsigned int spare = (unsigned int)(bytes * 8UL - width);
+
+    for (i = 0; i < bytes; ++i) {
+        unsigned int b = bits[bytes - 1UL - i];
+        if (b != 0U && b != 255U) {
+            b = ((b & 0x55U) << 1) | ((b >> 1) & 0x55U);
+            b = ((b & 0x33U) << 2) | ((b >> 2) & 0x33U);
+            b = ((b & 0x0fU) << 4) | (b >> 4);
+        }
+        out[i] = (unsigned char)b;
+    }
+    if (!spare) return;
+    for (i = 0; i < bytes; ++i)
+        out[i] = (unsigned char)((out[i] << spare) |
+                                 ((i + 1UL < bytes ? (unsigned int)out[i + 1UL] :
+                                                     0xffU) >> (8U - spare)));
 }
 
 /* Writes the sync word plus the 1796-byte page header for one srgb_8
@@ -315,6 +338,18 @@ int mp_pwg_encode_scanline(MPPwgEncoder *e, const unsigned char *rgb,
         e->failed = 1;
         return 0;
     }
+    e->last_length = *encoded_length;
+    *encoded = e->scratch;
+    return 1;
+}
+
+int mp_pwg_encode_bits_scanline(MPPwgEncoder *e, const unsigned char *bits,
+                                const unsigned char **encoded,
+                                unsigned long *encoded_length)
+{
+    if (!e || e->failed || !bits || !encoded || !encoded_length ||
+        e->rows_written >= e->height) return 0;
+    *encoded_length = mp_bits_row_pack(e->scratch, bits, e->width);
     e->last_length = *encoded_length;
     *encoded = e->scratch;
     return 1;

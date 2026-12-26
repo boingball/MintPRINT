@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "media_size.h"
+#include "text_font.h"
 
 typedef unsigned long ULONG;
 typedef long LONG;
@@ -18,9 +19,23 @@ typedef int BOOL;
 #define PRT_STDARGS
 #define MP_CONFIG_OPTION_MAX 64
 #define SPECIAL_NOFORMFEED 0x800
+#define MP_TEXT_STYLE_CODE 0x10U
+#define MP_TEXT_BLOCK_BYTES 1024UL
+#define MP_TEXT_TAB_COLUMNS 8UL
+struct MPTextBlock {
+    struct MPTextBlock *next;
+    ULONG used;
+    UBYTE data[MP_TEXT_BLOCK_BYTES];
+};
+struct MPTextCursor {
+    struct MPTextBlock *block;
+    ULONG offset;
+    UBYTE style;
+};
 #define PDERR_NOERR 0
 #define PDERR_CANCEL 1
-enum { aRIS, aRIN, aIND, aNEL, aVERP0 = 55, aVERP1, aSLPP, aPERF,
+enum { aRIS, aRIN, aIND, aNEL, aSGR0 = 5, aSGR3, aSGR23, aSGR4, aSGR24,
+       aSGR1, aSGR22, aVERP0 = 55, aVERP1, aSLPP, aPERF,
        aPERF0, aLMS, aRMS, aTMS, aBMS, aSLRM, aSTBM, aCAM };
 
 /* CONFIG_STATE */
@@ -34,6 +49,7 @@ static ULONG g_leading_aux_height, g_strip_nominal_band_height, g_split_at_row;
 static ULONG g_text_vertical_units, g_text_vertical_advances;
 static ULONG g_text_top_margin_line, g_text_margin_vmi, g_text_form_length_lines;
 static BOOL g_text_capture_failed, g_text_last_was_cr, g_text_seen;
+static UBYTE g_text_style;
 static char captured[256];
 static unsigned captured_size;
 static int finalized, fail_finalize, duplex, queued, submitted;
@@ -91,6 +107,7 @@ static void reset_test(void)
     mp_render_compat_reset();
     MintPRINTGraphicsFormFeed();
     g_text_capture_failed = g_text_last_was_cr = g_text_seen = FALSE;
+    g_text_style = 0;
     g_text_top_margin_line = g_text_margin_vmi = g_text_form_length_lines = 0;
     g_text_margins_cleared = FALSE;
     captured_size = 0;
@@ -111,6 +128,47 @@ static void command(UWORD cmd)
     BYTE line = 0, spacing = 36, crlf = 0;
     char params[2] = { 0, 0 };
     assert(TextDoSpecial(&cmd, NULL, &line, &spacing, &crlf, params) == 0);
+}
+
+/* Lays text out on pages of 4 lines of 5 and compares: "|" ends a line, "/"
+ * a page; a capital letter is a bold one. */
+static void pages(const char *text, const char *want)
+{
+    static struct MPTextBlock block;
+    struct MPTextCursor cursor;
+    char got[200];
+    unsigned n = 0;
+
+    block.next = NULL;
+    block.used = strlen(text);
+    memcpy(block.data, text, block.used);
+    cursor.block = &block;
+    cursor.offset = 0;
+    cursor.style = 0;
+    for (;;) {
+        UBYTE lines[4 * 6], styles[4 * 6], lengths[4];
+        BOOL form_feed;
+        ULONG count, i, k;
+
+        memset(lines, 0, sizeof(lines));
+        memset(styles, 0, sizeof(styles));
+        memset(lengths, 0, sizeof(lengths));
+        count = mp_text_parse_page(&cursor, lines, styles, lengths, 4, 5,
+                                   &form_feed);
+        if (!count && !form_feed) break;
+        for (i = 0; i < count; ++i) {
+            for (k = 0; k < lengths[i]; ++k)
+                got[n++] = (char)(lines[i * 6 + k] -
+                                  ((styles[i * 6 + k] & 1) ? 32 : 0));
+            got[n++] = '|';
+        }
+        got[n++] = '/';
+    }
+    got[n] = 0;
+    if (strcmp(got, want)) {
+        fprintf(stderr, "pages: got %s, want %s\n", got, want);
+        assert(0);
+    }
 }
 
 static void assert_page_reset(void)
@@ -214,6 +272,28 @@ int main(void)
     ConvFunc(NULL, 'B', 0);
     assert(g_text_seen && captured_size == 4);
     assert(memcmp(captured, "A\n\fB", 4) == 0 && finalized == 0);
+    /* Styles are kept with the text, each change once. */
+    captured_size = 0;
+    command(aSGR1);
+    command(aSGR1);
+    command(aSGR3);
+    command(aSGR22);
+    command(aSGR4);
+    command(aSGR0);
+    command(aSGR24);
+    assert(captured_size == 5 &&
+           memcmp(captured, "\x11\x13\x12\x16\x10", 5) == 0);
+
+    pages("ab\ncd", "ab|cd|/");
+    pages("abcde\nf\n", "abcde|f|/");        /* a full line, no gap */
+    pages("abcdefg\nh", "abcde|fg|h|/");      /* too long: it goes on */
+    pages("a\n\nb\n\nc\n", "a||b||/c|/");
+    pages("a\nb\nc\nabcde\nf", "a|b|c|abcde|/f|/");
+    pages("a\nb\nc\nabcdef", "a|b|c|abcde|/f|/");
+    pages("a\nb\nc\nd\n\fe", "a|b|c|d|/e|/"); /* no empty page */
+    pages("a\fb", "a|/b|/");
+    pages("a\x11" "bc\ndefghi\x10j", "aBC|DEFGH|Ij|/");
+    pages("abcd\te", "abcd |e|/");
     band(2478, 100);
     command(aRIN); /* initialize is not an eject */
     command(aIND);

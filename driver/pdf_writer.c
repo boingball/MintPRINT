@@ -318,7 +318,13 @@ void mp_pdf_doc_set_table(MPPdfEncoder *e, unsigned long *page_table,
 static int mp_pdf_page_common(MPPdfEncoder *e, unsigned long page_w,
                               unsigned long page_h, int kind)
 {
+    static const char * const styled[3] = {
+        "\n/F1 << /Type /Font /Subtype /Type1 /BaseFont /Courier-Bold",
+        "\n/F2 << /Type /Font /Subtype /Type1 /BaseFont /Courier-Oblique",
+        "\n/F3 << /Type /Font /Subtype /Type1 /BaseFont /Courier-BoldOblique"
+    };
     unsigned long base;
+    unsigned int i;
 
     if (!e || e->failed || !e->page_table || e->page_open || !page_w ||
         !page_h || e->page_count >= e->page_capacity)
@@ -339,8 +345,12 @@ static int mp_pdf_page_common(MPPdfEncoder *e, unsigned long page_w,
         if (!mp_pdf_uint(e, base + 2UL)) return 0;
         if (!mp_pdf_lit(e, " 0 R >> >> /Contents ")) return 0;
     } else {
-        if (!mp_pdf_lit(e, "] /Resources << /Font << /F0 3 0 R >> >>"
-                           " /Contents ")) return 0;
+        if (!mp_pdf_lit(e, "] /Resources << /Font << /F0 3 0 R")) return 0;
+        for (i = 0; i < 3U; ++i) {
+            if (!mp_pdf_lit(e, styled[i]) ||
+                !mp_pdf_lit(e, " /Encoding /WinAnsiEncoding >>")) return 0;
+        }
+        if (!mp_pdf_lit(e, " >> >> /Contents ")) return 0;
     }
     if (!mp_pdf_uint(e, base + 1UL)) return 0;
     return mp_pdf_lit(e, " 0 R >>\nendobj\n");
@@ -436,6 +446,17 @@ static int mp_pdf_text_uint(MPPdfEncoder *e, unsigned long v)
     return mp_pdf_text_raw(e, (const unsigned char *)buf, (unsigned long)n);
 }
 
+/* /F0 is Courier, /F1 bold, /F2 oblique, /F3 both. */
+static int mp_pdf_text_font(MPPdfEncoder *e, unsigned int style)
+{
+    return mp_pdf_text_lit(e, "/F") && mp_pdf_text_uint(e, style) &&
+           mp_pdf_text_lit(e, " ") &&
+           mp_pdf_text_uint(e, e->text_size / 10UL) &&
+           mp_pdf_text_lit(e, ".") &&
+           mp_pdf_text_uint(e, e->text_size % 10UL) &&
+           mp_pdf_text_lit(e, " Tf\n");
+}
+
 int mp_pdf_text_page_begin(MPPdfEncoder *e, unsigned long page_w,
                            unsigned long page_h, unsigned long left,
                            unsigned long first_baseline,
@@ -452,11 +473,8 @@ int mp_pdf_text_page_begin(MPPdfEncoder *e, unsigned long page_w,
     if (!mp_pdf_uint(e, MP_PDF_PAGE_OBJ(e->page_count - 1UL) + 3UL)) return 0;
     if (!mp_pdf_lit(e, " 0 R >>\nstream\n")) return 0;
 
-    if (!mp_pdf_text_lit(e, "BT\n/F0 ")) return 0;
-    if (!mp_pdf_text_uint(e, font_tenths / 10UL)) return 0;
-    if (!mp_pdf_text_lit(e, ".")) return 0;
-    if (!mp_pdf_text_uint(e, font_tenths % 10UL)) return 0;
-    if (!mp_pdf_text_lit(e, " Tf\n")) return 0;
+    e->text_size = font_tenths;
+    if (!mp_pdf_text_lit(e, "BT\n") || !mp_pdf_text_font(e, 0U)) return 0;
     if (!mp_pdf_text_uint(e, leading)) return 0;
     if (!mp_pdf_text_lit(e, " TL\n")) return 0;
     if (!mp_pdf_text_uint(e, left)) return 0;
@@ -466,14 +484,12 @@ int mp_pdf_text_page_begin(MPPdfEncoder *e, unsigned long page_w,
     return mp_pdf_text_lit(e, " Td\n");
 }
 
-int mp_pdf_text_line(MPPdfEncoder *e, const unsigned char *text,
-                     unsigned long length)
+/* (text) Tj */
+static int mp_pdf_text_show(MPPdfEncoder *e, const unsigned char *text,
+                            unsigned long length)
 {
     unsigned long i;
     unsigned long start = 0;
-
-    if (!e || e->failed || e->page_open != MP_PDF_PAGE_TEXT) return 0;
-    if (!text || !length) return mp_pdf_text_lit(e, "T*\n");
 
     if (!mp_pdf_text_lit(e, "(")) return 0;
     for (i = 0; i < length; ++i) {
@@ -484,7 +500,47 @@ int mp_pdf_text_line(MPPdfEncoder *e, const unsigned char *text,
         }
     }
     if (!mp_pdf_text_raw(e, text + start, length - start)) return 0;
-    return mp_pdf_text_lit(e, ") Tj T*\n");
+    return mp_pdf_text_lit(e, ") Tj");
+}
+
+int mp_pdf_text_line(MPPdfEncoder *e, const unsigned char *text,
+                     unsigned long length)
+{
+    return mp_pdf_text_styled_line(e, text, (const unsigned char *)0, length);
+}
+
+int mp_pdf_text_styled_line(MPPdfEncoder *e, const unsigned char *text,
+                            const unsigned char *styles, unsigned long length)
+{
+    unsigned long i, end;
+    unsigned int font = 0, under = 0;
+
+    if (!e || e->failed || e->page_open != MP_PDF_PAGE_TEXT) return 0;
+    if (!text || !length) return mp_pdf_text_lit(e, "T*\n");
+
+    for (i = 0; i < length; i = end) {
+        unsigned int style = styles ? styles[i] & 3U : 0U;
+
+        for (end = i; end < length &&
+                      (styles ? styles[end] & 3U : 0U) == style; ++end)
+            if (styles && (styles[end] & 4U)) under = 1U;
+        if (style != font) {
+            if (!mp_pdf_text_lit(e, "\n") || !mp_pdf_text_font(e, style))
+                return 0;
+            font = style;
+        }
+        if (!mp_pdf_text_show(e, text + i, end - i)) return 0;
+    }
+    if (font && (!mp_pdf_text_lit(e, "\n") || !mp_pdf_text_font(e, 0U)))
+        return 0;
+    if (under) {
+        /* The line again from its start, with only its underlines. */
+        if (!mp_pdf_text_lit(e, "\n0 0 Td (")) return 0;
+        for (i = 0; i < length; ++i)
+            if (!mp_pdf_text_lit(e, (styles[i] & 4U) ? "_" : " ")) return 0;
+        if (!mp_pdf_text_lit(e, ") Tj")) return 0;
+    }
+    return mp_pdf_text_lit(e, " T*\n");
 }
 
 int mp_pdf_page_finish(MPPdfEncoder *e)

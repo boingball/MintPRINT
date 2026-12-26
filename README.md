@@ -31,6 +31,16 @@ MintPrint Settings for setup, discovery and test printing.
 <img width="525" height="327" alt="image" src="https://github.com/user-attachments/assets/ba4cfd1f-8b0f-4aee-91b9-a6b221712ca5" />
 
 
+## What's new in 1.4.2
+
+- **Printed text has smooth letters** instead of an enlarged screen font, with
+  bold, italic and underline when a program asks for them.
+- **Faster again:** a page of text as JPEG takes 12 seconds on a 68030 instead
+  of 20 (measured in emulation).
+- **No more empty line** after a line that just fits, or empty page after a
+  full one.
+- **Driver revision 41.22.**
+
 ## What's new in 1.4.1
 
 - **Text prints about nine times faster** in every format: a page took ten
@@ -40,16 +50,6 @@ MintPrint Settings for setup, discovery and test printing.
 - **A printer that answers too slowly can no longer hold up a program** for
   good.
 - **Driver revision 41.21.**
-
-## What's new in 1.4.0
-
-- **Print to PDF:** tick one box in MintPrint Settings and a Unit saves PDF
-  files in a drawer you choose, instead of printing on paper. One file per
-  print job, no printer or TCP/IP stack needed, and `PRT:` text stays
-  searchable. Your real printer keeps its own Unit.
-- **Faster JPEG and PDF pages** wherever the paper is blank.
-- **MintPrint Settings starts without a TCP/IP stack.**
-- **Driver revision 41.20.**
 
 [Full release history and technical details](CHANGELOG.md)
 

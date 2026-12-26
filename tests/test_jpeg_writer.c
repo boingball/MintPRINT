@@ -242,7 +242,7 @@ static void test_text_shortcuts(void)
     static const unsigned long expected[3] = { 1888450118UL, 620016233UL, 4143891903UL };
     enum { W = 333, H = 251 };
     unsigned char *scratch = (unsigned char *)malloc(mp_jpeg_scratch_size(W));
-    void *cache = malloc(mp_jpeg_cache_size());
+    void *cache = malloc(mp_jpeg_cache_size(256));
     unsigned char rgb[W * 3];
     int kind, way;
 
@@ -256,7 +256,7 @@ static void test_text_shortcuts(void)
             assert(mp_jpeg_begin(&enc, W, H, scratch, mp_jpeg_scratch_size(W),
                                  sum_bytes, &s));
             memset(scratch, 77, mp_jpeg_scratch_size(W));
-            if (way & 1) mp_jpeg_set_cache(&enc, cache);
+            if (way & 1) mp_jpeg_set_cache(&enc, cache, 256);
             for (y = 0; y < H; ++y) {
                 unsigned char bits[(W + 7) / 8];
                 int white = 1;
@@ -284,6 +284,50 @@ static void test_text_shortcuts(void)
     free(scratch);
     free(cache);
     puts("text shortcuts: files unchanged");
+}
+
+/* The quick way for blocks of black and white has arithmetic of its own: any
+ * block must come out as it does the long way. */
+static void test_bits_blocks(void)
+{
+    enum { W = 1600, H = 1600 };
+    unsigned char *scratch = (unsigned char *)malloc(mp_jpeg_scratch_size(W));
+    void *cache = malloc(mp_jpeg_cache_size(64));
+    struct mp_sum sum[2] = { { 0, 0 }, { 0, 0 } };
+    int way;
+
+    assert(scratch && cache);
+    for (way = 0; way < 2; ++way) {
+        MPJpegEncoder enc;
+        unsigned char bits[W / 8];
+        unsigned int seed = 4711U;
+        int x, y;
+
+        assert(mp_jpeg_begin(&enc, W, H, scratch, mp_jpeg_scratch_size(W),
+                             sum_bytes, &sum[way]));
+        if (way) mp_jpeg_set_cache(&enc, cache, 64);
+        for (y = 0; y < H; ++y) {
+            for (x = 0; x < W / 8; ++x) {
+                unsigned int kind = ((unsigned int)x + (unsigned int)y / 8U) % 5U;
+                unsigned int r;
+
+                seed = seed * 1103515245U + 12345U;
+                r = seed >> 16;
+                bits[x] = (unsigned char)
+                    (kind == 0 ? r : kind == 1 ? r | r >> 5 :
+                     kind == 2 ? r & r >> 6 :
+                     kind == 3 ? ((r & 3U) ? 0U : r) :
+                     0xff00U >> (((unsigned int)y + (unsigned int)x) % 9U));
+            }
+            assert(mp_jpeg_write_bits_scanline(&enc, bits));
+        }
+        assert(mp_jpeg_finish(&enc));
+        assert(enc.blocks_total == 200UL * 200UL * 3UL / 2UL);
+    }
+    assert(sum[0].bytes == sum[1].bytes && sum[0].sum == sum[1].sum);
+    free(scratch);
+    free(cache);
+    printf("blocks of black and white: %lu bytes both ways\n", sum[0].bytes);
 }
 
 int main(void)
@@ -332,6 +376,7 @@ int main(void)
     test_flat_encoder_fast_path();
     test_nonflat_encoder_still_uses_dct();
     test_text_shortcuts();
+    test_bits_blocks();
 
     puts("jpeg AAN/JPEG Turbo tests passed");
     return 0;
