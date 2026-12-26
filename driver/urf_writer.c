@@ -53,6 +53,7 @@
  */
 
 #include "urf_writer.h"
+#include "bits_row.h"
 
 static int mp_urf_raw(MPUrfEncoder *e, const unsigned char *p, unsigned long n)
 {
@@ -229,6 +230,15 @@ int mp_urf_write_scanline(MPUrfEncoder *e, const unsigned char *rgb)
     }
     e->last_length = encoded_length;
     if (!mp_urf_raw(e, e->scratch, encoded_length)) return 0;
+    ++e->rows_written;
+    return 1;
+}
+
+int mp_urf_write_bits_scanline(MPUrfEncoder *e, const unsigned char *bits)
+{
+    if (!e || e->failed || !bits || e->rows_written >= e->height) return 0;
+    e->last_length = mp_bits_row_pack(e->scratch, bits, e->width);
+    if (!mp_urf_raw(e, e->scratch, e->last_length)) return 0;
     ++e->rows_written;
     return 1;
 }

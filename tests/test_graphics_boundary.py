@@ -23,7 +23,7 @@ def function(source, name):
     # These C sources use unindented function headers/closing braces and
     # indented nested blocks. Fail closed if a refactor changes that shape.
     pattern = (
-        r"^(?:static )?(?:LONG PRT_STDARGS|VOID|void|BOOL) "
+        r"^(?:static )?(?:LONG PRT_STDARGS|VOID|void|BOOL|ULONG) "
         + re.escape(name)
         + r"\([^;]*?\)\n\{\n.*?^\}"
     )
@@ -52,7 +52,7 @@ def main():
                   "MintPRINTCompatRender")),
         (core, ("MintPRINTGraphicsFormFeed", "MintPRINTNoteVerticalAdvance",
                 "MintPRINTResetVerticalAdvances", "DoSpecial")),
-        (text, ("ConvFunc", "TextDoSpecial")),
+        (text, ("mp_text_next", "mp_text_parse_page", "ConvFunc", "TextDoSpecial")),
     ):
         functions.extend(function(source, name) for name in names)
 

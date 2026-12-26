@@ -67,6 +67,9 @@ unsigned long mp_pwg_scratch_size(unsigned long width);
 void mp_pwg_backside_transform(const char *sides, const char *sheet_back,
                                long *cross_feed, long *feed);
 void mp_pwg_reverse_rgb_row(unsigned char *rgb, unsigned long width);
+/* The same for a row of bits; out must be another row. */
+void mp_pwg_reverse_bits_row(unsigned char *out, const unsigned char *bits,
+                             unsigned long width);
 /* page_pts_x/y is the PHYSICAL page size (in 1/72in points) declared in
  * the header's PageSize field - independent of width/height, which are
  * only the pixel raster's own dimensions. Pass 0 for either to fall back
@@ -103,6 +106,11 @@ int mp_pwg_write_scanline(MPPwgEncoder *enc, const unsigned char *rgb);
 int mp_pwg_encode_scanline(MPPwgEncoder *enc, const unsigned char *rgb,
                            const unsigned char **encoded,
                            unsigned long *encoded_length);
+/* A row of bits, 1 for white: the bytes mp_pwg_encode_scanline() makes of the
+ * same row in black and white RGB, many times sooner. */
+int mp_pwg_encode_bits_scanline(MPPwgEncoder *enc, const unsigned char *bits,
+                                const unsigned char **encoded,
+                                unsigned long *encoded_length);
 /* The row encoded last once more: much cheaper than looking at its pixels
  * again when the caller knows it is the same.  Fails before the first row. */
 int mp_pwg_encode_same_scanline(MPPwgEncoder *enc,

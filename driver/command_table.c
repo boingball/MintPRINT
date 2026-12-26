@@ -10,7 +10,7 @@
  *
  * The command table remains deliberately conservative for the first text
  * implementation.  Plain characters, CR/LF, TAB, wrapping and form feed are
- * supported; most printer escape-language styling is still ignored.
+ * supported, and bold, italic and underline; other styling is ignored.
  */
 
 #include <exec/types.h>
@@ -20,13 +20,8 @@
 #include <devices/printer.h>
 #include <devices/prtbase.h>
 #include <intuition/preferences.h>
-#include <graphics/gfx.h>
-#include <graphics/gfxbase.h>
-#include <graphics/rastport.h>
-#include <graphics/text.h>
 #include <proto/dos.h>
 #include <proto/exec.h>
-#include <proto/graphics.h>
 
 #include "config.h"
 #include "jpeg_writer.h"
@@ -38,10 +33,14 @@
 #include "ipp_client.h"
 #include "media_size.h"
 #include "spool.h"
+#include "text_font.h"
 
 #define MP_TEXT_BLOCK_BYTES 1024UL
 #define MP_TEXT_MAX_COLUMNS 136UL
 #define MP_TEXT_TAB_COLUMNS 8UL
+/* In the captured text a style is the byte 0x10 + MP_STYLE_...: no other
+ * control characters but tab, line and form feed are ever kept. */
+#define MP_TEXT_STYLE_CODE 0x10U
 
 /* Text-capture job file base names, combined with g_text_config.spool (see
  * driver_core.c's identical MP_JOB_BASE_ names and mp_build_spool_paths()
@@ -81,6 +80,7 @@ struct MPTextBlock {
 struct MPTextCursor {
     struct MPTextBlock *block;
     ULONG offset;
+    UBYTE style;
 };
 
 extern struct ExecBase *SysBase;
@@ -94,15 +94,12 @@ extern LONG PRT_STDARGS DoSpecial(UWORD *command, UBYTE output_buffer[],
 extern VOID MintPRINTNoteVerticalAdvance(ULONG vmi_216ths);
 extern VOID MintPRINTResetVerticalAdvances(void);
 
-/* Required by proto/graphics.h library stubs.  Text output opens the library
- * only while DriverClose is rasterising captured PRT: data. */
-struct GfxBase *GfxBase = NULL;
-
 static struct MPTextBlock *g_text_head = NULL;
 static struct MPTextBlock *g_text_tail = NULL;
 static BOOL g_text_seen = FALSE;
 static BOOL g_text_capture_failed = FALSE;
 static BOOL g_text_last_was_cr = FALSE;
+static UBYTE g_text_style = 0;
 
 static struct MPConfig g_text_config;
 static MPJpegEncoder g_text_jpeg;
@@ -168,6 +165,7 @@ static void mp_text_free_capture(void)
     g_text_seen = FALSE;
     g_text_capture_failed = FALSE;
     g_text_last_was_cr = FALSE;
+    g_text_style = 0;
 }
 
 static BOOL mp_text_append(UBYTE c)
@@ -251,8 +249,9 @@ LONG PRT_STDARGS ConvFunc(UBYTE *buf, UBYTE c, LONG crlf_flag)
 
 /* printer.device can express line movement as the standard aIND/aNEL
  * commands (ESC D / ESC E) instead of literal LF/CRLF bytes.  Preserve those
- * two layout operations in our captured text stream; all other command-table
- * operations still use the existing graphics-era DoSpecial no-op for now. */
+ * two layout operations and the letters' style in our captured text stream;
+ * all other command-table operations still use the existing graphics-era
+ * DoSpecial no-op for now. */
 LONG PRT_STDARGS TextDoSpecial(UWORD *command, UBYTE output_buffer[],
                                BYTE *current_line_position,
                                BYTE *current_line_spacing,
@@ -266,6 +265,25 @@ LONG PRT_STDARGS TextDoSpecial(UWORD *command, UBYTE output_buffer[],
         if (!g_text_capture_failed)
             mp_text_append('\n');
         return 0;
+    }
+
+    if (command) {
+        UBYTE style = g_text_style;
+
+        switch (*command) {
+            case aRIS: case aRIN: case aSGR0: style = 0; break;
+            case aSGR1:  style |= MP_STYLE_BOLD; break;
+            case aSGR22: style &= (UBYTE)~MP_STYLE_BOLD; break;
+            case aSGR3:  style |= MP_STYLE_ITALIC; break;
+            case aSGR23: style &= (UBYTE)~MP_STYLE_ITALIC; break;
+            case aSGR4:  style |= MP_STYLE_UNDERLINE; break;
+            case aSGR24: style &= (UBYTE)~MP_STYLE_UNDERLINE; break;
+        }
+        if (style != g_text_style) {
+            g_text_style = style;
+            if (!g_text_capture_failed)
+                mp_text_append((UBYTE)(MP_TEXT_STYLE_CODE | style));
+        }
     }
 
     return DoSpecial(command, output_buffer, current_line_position,
@@ -418,7 +436,7 @@ static ULONG mp_text_lpi(void)
 }
 
 static ULONG mp_text_parse_page(struct MPTextCursor *cursor,
-                                UBYTE *lines, UBYTE *lengths,
+                                UBYTE *lines, UBYTE *styles, UBYTE *lengths,
                                 ULONG max_lines, ULONG max_columns,
                                 BOOL *form_feed)
 {
@@ -428,13 +446,36 @@ static ULONG mp_text_parse_page(struct MPTextCursor *cursor,
 
     *form_feed = FALSE;
 
-    while (line < max_lines && mp_text_next(cursor, &c)) {
-        UBYTE *dst = lines + line * (max_columns + 1UL);
+    for (;;) {
+        struct MPTextCursor before = *cursor;
+        UBYTE *dst;
+        UBYTE *dst_style;
+
+        if (line >= max_lines || !mp_text_next(cursor, &c))
+            break;
+        /* A full line goes on in the next one only when there is more of it:
+         * a line that just fits must not leave an empty one behind it. */
+        if (col >= max_columns && (c == '\t' || (c >= 0x20 && c != 0x7f))) {
+            lengths[line++] = (UBYTE)col;
+            col = 0;
+            if (line >= max_lines) {
+                *cursor = before;       /* the next page starts with it */
+                break;
+            }
+        }
+        dst = lines + line * (max_columns + 1UL);
+        dst_style = styles + line * (max_columns + 1UL);
+
+        if ((c & 0xf8U) == MP_TEXT_STYLE_CODE) {
+            cursor->style = (UBYTE)(c & 7U);
+            continue;
+        }
 
         if (c == '\f') {
             if (col) {
                 lengths[line] = (UBYTE)col;
                 ++line;
+                col = 0;
             }
             *form_feed = TRUE;
             break;
@@ -452,22 +493,29 @@ static ULONG mp_text_parse_page(struct MPTextCursor *cursor,
                              MP_TEXT_TAB_COLUMNS;
             if (next_tab > max_columns)
                 next_tab = max_columns;
-            while (col < next_tab)
+            while (col < next_tab) {
+                dst_style[col] = cursor->style;
                 dst[col++] = ' ';
+            }
         } else if (c >= 0x20 && c != 0x7f) {
+            dst_style[col] = cursor->style;
             dst[col++] = c;
-        }
-
-        if (col >= max_columns) {
-            lengths[line] = (UBYTE)col;
-            ++line;
-            col = 0;
         }
     }
 
     if (line < max_lines && col) {
         lengths[line] = (UBYTE)col;
         ++line;
+    }
+
+    /* A form feed right after a full page ends that page, not an empty one. */
+    if (line >= max_lines && !*form_feed) {
+        struct MPTextCursor before = *cursor;
+
+        if (mp_text_next(cursor, &c) && c == '\f')
+            *form_feed = TRUE;
+        else
+            *cursor = before;
     }
 
     return line;
@@ -550,7 +598,7 @@ static void mp_text_pwg_close_aux(void)
 /* Appends one already-PWG-encoded row to the deferred backside store
  * (length-prefixed the same way driver_core.c's mp_pwg_accept_row() does),
  * or writes it straight through when no reordering is needed. */
-static BOOL mp_text_pwg_accept_row(BOOL defer, const UBYTE *rgb, BOOL same)
+static BOOL mp_text_pwg_accept_row(BOOL defer, const UBYTE *bits, BOOL same)
 {
     const unsigned char *encoded;
     unsigned long encoded_length;
@@ -558,8 +606,8 @@ static BOOL mp_text_pwg_accept_row(BOOL defer, const UBYTE *rgb, BOOL same)
 
     if (same ? !mp_pwg_encode_same_scanline(&g_text_pwg, &encoded,
                                             &encoded_length) :
-               !mp_pwg_encode_scanline(&g_text_pwg, rgb, &encoded,
-                                       &encoded_length))
+               !mp_pwg_encode_bits_scanline(&g_text_pwg, bits, &encoded,
+                                            &encoded_length))
         return FALSE;
 
     if (!defer)
@@ -634,45 +682,125 @@ static BOOL mp_text_pwg_replay_backside(ULONG rows, UBYTE *scratch,
     return TRUE;
 }
 
-/* The rows of one page of text.  A page is mostly empty paper, and each of
- * the font's few rows is repeated several times to make a letter the right
- * size, so a row is only drawn when it differs from the one before.  Filling
- * and drawing every one of the 3508 rows of an A4 page separately took
- * minutes on a 68020 or 68030. */
-#define MP_TEXT_MAX_GLYPH 128   /* pixels: 1200 dpi at 10 a inch needs 90 */
+/* The letters used so far in a document, filled in at its size.  They come
+ * from the outlines in text_font.c the first time each is needed. */
+struct MPTextGlyph {
+    WORD left;                  /* pixels from the cell's left edge */
+    WORD top;                   /* rows from the base line */
+    UWORD rows;
+    UWORD words;                /* MPFontWords in a row */
+    ULONG bytes;                /* of this allocation */
+    /* MPFontWord bits[rows][words] */
+};
+
+#define MP_TEXT_GLYPH_BITS(g) ((const MPFontWord *)((g) + 1))
+
+struct MPTextLetters {
+    MPFontSize size;
+    BOOL full;                  /* no memory for another letter */
+    struct MPTextGlyph *glyph[MP_FONT_STYLES][256];
+    UBYTE blank[MP_FONT_STYLES][256];   /* nothing to print */
+    MPFontWork work;
+};
+
+static struct MPTextLetters *g_text_letters = NULL;
+
+static void mp_text_letters_flush(struct MPTextLetters *letters)
+{
+    ULONG style, code;
+
+    for (style = 0; style < MP_FONT_STYLES; ++style) {
+        for (code = 0; code < 256UL; ++code) {
+            struct MPTextGlyph *glyph = letters->glyph[style][code];
+            if (glyph)
+                FreeMem(glyph, glyph->bytes);
+            letters->glyph[style][code] = NULL;
+        }
+    }
+}
+
+static void mp_text_letters_free(void)
+{
+    if (!g_text_letters)
+        return;
+    mp_text_letters_flush(g_text_letters);
+    FreeMem(g_text_letters, (ULONG)sizeof(*g_text_letters));
+    g_text_letters = NULL;
+}
+
+/* NULL for a letter with nothing to print, or (letters->full) no memory. */
+static const struct MPTextGlyph *mp_text_letter(struct MPTextLetters *letters,
+                                                ULONG code, ULONG style)
+{
+    struct MPTextGlyph *glyph;
+    ULONG bytes;
+
+    style &= MP_STYLE_BOLD | MP_STYLE_ITALIC;
+    glyph = letters->glyph[style][code];
+    if (glyph || letters->blank[style][code])
+        return glyph;
+    if (!mp_font_load(&letters->work, &letters->size, code, style)) {
+        letters->blank[style][code] = 1;
+        return NULL;
+    }
+    bytes = (ULONG)sizeof(*glyph) + (ULONG)letters->work.rows *
+            (ULONG)letters->work.words * (ULONG)sizeof(MPFontWord);
+    glyph = (struct MPTextGlyph *)AllocMem(bytes, MEMF_PUBLIC);
+    if (!glyph) {
+        letters->full = TRUE;
+        return NULL;
+    }
+    glyph->left = (WORD)letters->work.left;
+    glyph->top = (WORD)letters->work.top;
+    glyph->rows = (UWORD)letters->work.rows;
+    glyph->words = (UWORD)letters->work.words;
+    glyph->bytes = bytes;
+    mp_font_fill(&letters->work, (MPFontWord *)(glyph + 1));
+    letters->glyph[style][code] = glyph;
+    return glyph;
+}
+
+/* One line's letters, looked up once for all of its rows. */
+struct MPTextLine {
+    ULONG index;                /* which line, or MP_TEXT_NO_LINE */
+    ULONG count;                /* letters with something to print */
+    LONG first, end;            /* the rows with ink, from the base line */
+    BOOL underlined;
+    const struct MPTextGlyph *glyph[MP_TEXT_MAX_COLUMNS];
+    UWORD x[MP_TEXT_MAX_COLUMNS];
+};
+
+#define MP_TEXT_NO_LINE 0xffffffffUL
+
+/* The rows of one page of text, as bits: 1 is white, as the encoders want
+ * them.  Accents reach into the line above and tails into the one below, so
+ * a row can have ink of two lines. */
 struct MPTextPage {
-    struct RastPort rp;
-    struct BitMap bitmap;
-    struct TextFont *font;
-    PLANEPTR plane;
-    BOOL packed;                /* rows are bits, for the JPEG encoder */
+    UBYTE *rows;                /* the ink row, a white row, a turned row */
+    ULONG row_bytes;
+    ULONG rows_bytes;
     const UBYTE *last;          /* the row returned last */
     BOOL white;                 /* it is empty paper */
     BOOL same;                  /* it is the one before it once more */
-    UBYTE *rgb;                 /* the ink row, then a white row */
-    ULONG rgb_bytes;
+    BOOL reverse;
     ULONG width;
-    ULONG source_width;
-    ULONG source_height;
     ULONG top_margin;
     ULONG left_px;
     ULONG cell_width;
-    ULONG glyph_width;
-    ULONG glyph_xoff;
-    ULONG glyph_top;
-    ULONG glyph_height;
     ULONG line_height;
+    LONG base;                  /* of a line's rows, the base line */
+    LONG under;                 /* underlines: rows below the base line */
+    LONG under_rows;
     ULONG max_columns;
     const UBYTE *lines;
+    const UBYTE *styles;
     const UBYTE *lengths;
     ULONG line_count;
-    ULONG drawn_line;           /* the line in the bitmap, */
-    ULONG drawn_row;            /* and its row in the ink row */
-    BOOL reverse;
-    UBYTE column[MP_TEXT_MAX_GLYPH];    /* the font's column of each pixel */
+    struct MPTextLine *line;    /* two of them: odd and even lines */
 };
 
-#define MP_TEXT_NOT_DRAWN 0xffffffffUL
+/* White on both sides of a row, for letters that reach over its ends. */
+#define MP_TEXT_ROW_SLACK 32UL
 
 static void mp_text_whiten(UBYTE *p, ULONG bytes)
 {
@@ -685,167 +813,206 @@ static void mp_text_whiten(UBYTE *p, ULONG bytes)
 
 static void mp_text_page_free(struct MPTextPage *page)
 {
-    if (page->rgb)
-        FreeMem(page->rgb, page->rgb_bytes * 2UL);
-    if (page->plane)
-        FreeRaster(page->plane, page->source_width, page->source_height);
-    page->rgb = NULL;
-    page->plane = NULL;
+    if (page->rows)
+        FreeMem(page->rows, page->rows_bytes);
+    page->rows = NULL;
 }
 
-/* Clean up with mp_text_page_free(), whatever this returns. */
+/* Clean up with mp_text_page_free(), whatever this returns; the letters stay
+ * for the next page, until mp_text_letters_free(). */
 static BOOL mp_text_page_init(struct MPTextPage *page, ULONG width, ULONG dpi,
                               ULONG left_px, ULONG cell_width,
-                              ULONG line_height, ULONG glyph_height,
-                              ULONG max_columns, const UBYTE *lines,
+                              ULONG line_height, ULONG max_columns,
+                              const UBYTE *lines, const UBYTE *styles,
                               const UBYTE *lengths, ULONG line_count,
-                              BOOL packed, BOOL reverse)
+                              BOOL reverse)
 {
-    ULONG i;
+    ULONG em;
 
-    page->plane = NULL;
-    page->rgb = NULL;
-    if (!GfxBase || !GfxBase->DefaultFont || !width || !line_height)
+    page->rows = NULL;
+    if (!width || !line_height || max_columns > MP_TEXT_MAX_COLUMNS)
         return FALSE;
 
-    if ((cell_width * 3UL) / 4UL > MP_TEXT_MAX_GLYPH)
-        return FALSE;
-
-    page->font = GfxBase->DefaultFont;
-    page->source_height = (ULONG)page->font->tf_YSize;
-    page->source_width = max_columns * (ULONG)page->font->tf_XSize;
-    if (!page->source_width || !page->source_height)
-        return FALSE;
-
-    InitBitMap(&page->bitmap, 1, (LONG)page->source_width,
-               (LONG)page->source_height);
-    page->plane = AllocRaster(page->source_width, page->source_height);
-    if (!page->plane)
-        return FALSE;
-    page->bitmap.Planes[0] = page->plane;
-
-    InitRastPort(&page->rp);
-    page->rp.BitMap = &page->bitmap;
-    SetFont(&page->rp, page->font);
-    SetAPen(&page->rp, 1);
-    SetBPen(&page->rp, 0);
-    SetDrMd(&page->rp, JAM1);
+    if (!g_text_letters) {
+        g_text_letters = (struct MPTextLetters *)
+            AllocMem((ULONG)sizeof(*g_text_letters), MEMF_PUBLIC | MEMF_CLEAR);
+        if (!g_text_letters ||
+            !mp_font_size(&g_text_letters->size, (unsigned int)cell_width,
+                          (unsigned int)line_height)) {
+            mp_text_log("MintPRINT: PRT text has no letters of this size");
+            return FALSE;
+        }
+    }
+    em = (ULONG)g_text_letters->size.em;
 
     page->width = width;
-    page->packed = packed;
-    page->rgb_bytes = ((packed ? (width + 7UL) >> 3 : width * 3UL) + 3UL) &
-                      ~3UL;
-    page->rgb = (UBYTE *)AllocMem(page->rgb_bytes * 2UL, MEMF_PUBLIC);
-    if (!page->rgb)
+    page->row_bytes = (((width + 31UL) >> 5) << 2) + 2UL * MP_TEXT_ROW_SLACK;
+    page->rows_bytes = page->row_bytes * 3UL +
+                       2UL * (ULONG)sizeof(struct MPTextLine);
+    page->rows = (UBYTE *)AllocMem(page->rows_bytes, MEMF_PUBLIC);
+    if (!page->rows)
         return FALSE;
-    mp_text_whiten(page->rgb, page->rgb_bytes * 2UL);
+    mp_text_whiten(page->rows, page->row_bytes * 3UL);
+    page->line = (struct MPTextLine *)(page->rows + page->row_bytes * 3UL);
+    page->line[0].index = MP_TEXT_NO_LINE;
+    page->line[1].index = MP_TEXT_NO_LINE;
 
     page->top_margin = dpi / 4UL;
     page->left_px = left_px;
     page->cell_width = cell_width;
-    page->glyph_width = (cell_width * 3UL) / 4UL;
-    if (!page->glyph_width)
-        page->glyph_width = 1;
-    for (i = 0; i < page->glyph_width; ++i)
-        page->column[i] = (UBYTE)((i * (ULONG)page->font->tf_XSize) /
-                                  page->glyph_width);
-    page->glyph_xoff = (cell_width > page->glyph_width) ?
-                       (cell_width - page->glyph_width) / 2UL : 0;
     page->line_height = line_height;
-    page->glyph_height = glyph_height;
-    page->glyph_top = (line_height > glyph_height) ?
-                      (line_height - glyph_height) / 2UL : 0;
+    /* The letters' height is .76 em above the base line and .24 below. */
+    page->base = (line_height > em ? (LONG)((line_height - em) / 2UL) : 0L) +
+                 (LONG)((em * 39UL + 25UL) / 50UL);
+    page->under = (LONG)((em * 11UL + 50UL) / 100UL);
+    page->under_rows = (LONG)((em + 12UL) / 24UL);
+    if (page->under_rows < 1L) page->under_rows = 1L;
     page->max_columns = max_columns;
     page->lines = lines;
+    page->styles = styles;
     page->lengths = lengths;
     page->line_count = line_count;
-    page->drawn_line = MP_TEXT_NOT_DRAWN;
-    page->drawn_row = MP_TEXT_NOT_DRAWN;
     page->last = NULL;
     page->reverse = reverse;
     return TRUE;
 }
 
-/* Row y of the page, as RGB or bits; page->white and page->same tell what the
- * caller may skip.  It may not write to the row: the next one is often the
- * same. */
+/* The letters of a line.  Without memory for all of them the others are
+ * forgotten first; NULL if that was not enough. */
+static struct MPTextLine *mp_text_page_line(struct MPTextPage *page,
+                                            ULONG index)
+{
+    struct MPTextLine *line = &page->line[index & 1UL];
+    const UBYTE *text = page->lines + index * (page->max_columns + 1UL);
+    const UBYTE *styles = page->styles + index * (page->max_columns + 1UL);
+    ULONG tries, i;
+
+    if (line->index == index)
+        return line;
+    for (tries = 0; tries < 2UL; ++tries) {
+        ULONG x = page->left_px;
+
+        g_text_letters->full = FALSE;
+        line->index = index;
+        line->count = 0;
+        line->first = 0x7fff;
+        line->end = -0x7fff;
+        line->underlined = FALSE;
+        for (i = 0; i < (ULONG)page->lengths[index] &&
+                    !g_text_letters->full; ++i, x += page->cell_width) {
+            const struct MPTextGlyph *glyph;
+
+            if (styles[i] & MP_STYLE_UNDERLINE)
+                line->underlined = TRUE;
+            glyph = mp_text_letter(g_text_letters, text[i], styles[i]);
+            if (!glyph || x >= page->width)
+                continue;
+            line->glyph[line->count] = glyph;
+            line->x[line->count++] = (UWORD)x;
+            if (glyph->top < line->first)
+                line->first = glyph->top;
+            if ((LONG)glyph->top + (LONG)glyph->rows > line->end)
+                line->end = (LONG)glyph->top + (LONG)glyph->rows;
+        }
+        if (line->underlined) {
+            if (page->under < line->first)
+                line->first = page->under;
+            if (page->under + page->under_rows > line->end)
+                line->end = page->under + page->under_rows;
+        }
+        if (!g_text_letters->full)
+            return line;
+        mp_text_letters_flush(g_text_letters);
+        page->line[0].index = MP_TEXT_NO_LINE;
+        page->line[1].index = MP_TEXT_NO_LINE;
+    }
+    mp_text_log("MintPRINT: PRT text ran out of memory for its letters");
+    return NULL;
+}
+
+static void mp_text_underline(const struct MPTextPage *page, UBYTE *row,
+                              ULONG index)
+{
+    const UBYTE *styles = page->styles + index * (page->max_columns + 1UL);
+    ULONG i, x = page->left_px;
+
+    for (i = 0; i < (ULONG)page->lengths[index]; ++i, x += page->cell_width) {
+        ULONG at, end = x + page->cell_width;
+
+        if (!(styles[i] & MP_STYLE_UNDERLINE))
+            continue;
+        if (end > page->width)
+            end = page->width;
+        for (at = x; at < end; ++at)
+            row[at >> 3] &= (UBYTE)~(0x80U >> (at & 7UL));
+    }
+}
+
+/* Row y of the page; page->white and page->same tell what the caller may
+ * skip.  NULL without memory. */
 static const UBYTE *mp_text_page_row(struct MPTextPage *page, ULONG y)
 {
-    ULONG line_index;
-    ULONG inside;
-    ULONG source_y;
-    ULONG count;
-    ULONG char_index;
-    ULONG src_base;
-    ULONG x;
-    const UBYTE *bits;
-    const UBYTE *before = page->last;
+    UBYTE *ink = page->rows + MP_TEXT_ROW_SLACK;
+    UBYTE *white = ink + page->row_bytes;
+    UBYTE *turned = white + page->row_bytes;
+    LONG down = (LONG)y - (LONG)page->top_margin;
+    LONG at = down < 0 ? -1L : down / (LONG)page->line_height;
+    LONG index;
+    BOOL drawn = FALSE;
 
-    page->white = TRUE;
-    page->same = before == page->rgb + page->rgb_bytes;
-    page->last = page->rgb + page->rgb_bytes;
-    if (y < page->top_margin)
-        return page->last;
-    line_index = (y - page->top_margin) / page->line_height;
-    inside = (y - page->top_margin) % page->line_height;
-    if (line_index >= page->line_count || !page->lengths[line_index] ||
-        inside < page->glyph_top ||
-        inside >= page->glyph_top + page->glyph_height)
-        return page->last;
+    for (index = at - 1L; index <= at + 1L; ++index) {
+        struct MPTextLine *line;
+        LONG row;
+        ULONG i;
 
-    page->white = FALSE;
-    page->same = FALSE;
-    page->last = page->rgb;
-    count = (ULONG)page->lengths[line_index];
-    source_y = ((inside - page->glyph_top) * page->source_height) /
-               page->glyph_height;
-    if (page->drawn_line != line_index) {
-        SetRast(&page->rp, 0);
-        Move(&page->rp, 0, (LONG)page->font->tf_Baseline);
-        Text(&page->rp,
-             (CONST_STRPTR)(page->lines +
-                            line_index * (page->max_columns + 1UL)), count);
-        WaitBlit();
-        page->drawn_line = line_index;
-        page->drawn_row = MP_TEXT_NOT_DRAWN;
-    }
-    if (page->drawn_row == source_y) {
-        page->same = before == page->rgb;
-        return page->rgb;
-    }
+        if (index < 0L || index >= (LONG)page->line_count ||
+            !page->lengths[index])
+            continue;
+        row = down - index * (LONG)page->line_height - page->base;
+        /* The neighbours reach half a line over at the most; only two lines'
+         * letters are kept at a time. */
+        if (row < -page->base - (LONG)page->line_height / 2L ||
+            row >= (LONG)page->line_height - page->base +
+                   (LONG)page->line_height / 2L)
+            continue;
+        line = mp_text_page_line(page, (ULONG)index);
+        if (!line)
+            return NULL;
+        if (row < line->first || row >= line->end)
+            continue;
+        if (!drawn)
+            mp_text_whiten(page->rows, page->row_bytes);
+        drawn = TRUE;
+        for (i = 0; i < line->count; ++i) {
+            const struct MPTextGlyph *glyph = line->glyph[i];
+            LONG r = row - (LONG)glyph->top;
 
-    mp_text_whiten(page->rgb, page->rgb_bytes);
-    bits = (const UBYTE *)page->plane +
-           source_y * (ULONG)page->bitmap.BytesPerRow;
-    x = page->left_px + page->glyph_xoff;
-    src_base = 0;
-    for (char_index = 0; char_index < count; ++char_index) {
-        ULONG gx;
-
-        for (gx = 0; gx < page->glyph_width; ++gx) {
-            ULONG src_x = src_base + page->column[gx];
-            ULONG out_x = x + gx;
-
-            if (!(bits[src_x >> 3] & (UBYTE)(0x80U >> (src_x & 7UL))))
+            if (r < 0L || r >= (LONG)glyph->rows)
                 continue;
-            if (out_x >= page->width)
-                break;
-            if (page->packed) {
-                page->rgb[out_x >> 3] &= (UBYTE)~(0x80U >> (out_x & 7UL));
-            } else {
-                UBYTE *out = page->rgb + out_x * 3UL;
-                out[0] = 0;
-                out[1] = 0;
-                out[2] = 0;
-            }
+            if (glyph->words == 1U)
+                mp_font_blit(ink, (LONG)line->x[i] + glyph->left,
+                             MP_TEXT_GLYPH_BITS(glyph) + r, 1U);
+            else
+                mp_font_blit(ink, (LONG)line->x[i] + glyph->left,
+                             MP_TEXT_GLYPH_BITS(glyph) + r * glyph->words,
+                             glyph->words);
         }
-        x += page->cell_width;
-        src_base += (ULONG)page->font->tf_XSize;
+        if (line->underlined && row >= page->under &&
+            row < page->under + page->under_rows)
+            mp_text_underline(page, ink, (ULONG)index);
     }
-    if (page->reverse)
-        mp_pwg_reverse_rgb_row(page->rgb, page->width);
-    page->drawn_row = source_y;
-    return page->rgb;
+
+    page->white = !drawn;
+    page->same = !drawn && page->last == white;
+    if (!drawn) {
+        page->last = white;
+    } else if (page->reverse) {
+        mp_pwg_reverse_bits_row(turned, ink, page->width);
+        page->last = turned;
+    } else {
+        page->last = ink;
+    }
+    return page->last;
 }
 
 /* Duplex counterpart of mp_text_print_page(): renders one PWG page into the
@@ -858,8 +1025,9 @@ static const UBYTE *mp_text_page_row(struct MPTextPage *page, ULONG y)
  * odd physical pages (0, 2, 4, ...) are fronts, even ones are backs. */
 static BOOL mp_text_print_page_duplex(ULONG width, ULONG height, ULONG dpi,
                                       ULONG left_px, ULONG cell_width,
-                                      ULONG line_height, ULONG glyph_height,
+                                      ULONG line_height,
                                       ULONG max_columns, UBYTE *lines,
+                                      UBYTE *styles,
                                       UBYTE *lengths, ULONG line_count,
                                       ULONG page_index)
 {
@@ -875,8 +1043,7 @@ static BOOL mp_text_print_page_duplex(ULONG width, ULONG height, ULONG dpi,
     LONG cross_feed = 1;
     LONG feed = 1;
 
-    page.plane = NULL;
-    page.rgb = NULL;
+    page.rows = NULL;
     if (!width || !height)
         return FALSE;
 
@@ -896,8 +1063,8 @@ static BOOL mp_text_print_page_duplex(ULONG width, ULONG height, ULONG dpi,
     defer_rows = backside && feed < 0;
 
     if (!mp_text_page_init(&page, width, dpi, left_px, cell_width,
-                           line_height, glyph_height, max_columns,
-                           lines, lengths, line_count, FALSE, cross_feed < 0))
+                           line_height, max_columns,
+                           lines, styles, lengths, line_count, cross_feed < 0))
         goto done;
 
     write_sync = (page_index == 0UL);
@@ -919,9 +1086,9 @@ static BOOL mp_text_print_page_duplex(ULONG width, ULONG height, ULONG dpi,
     }
 
     for (y = 0; y < height; ++y) {
-        const UBYTE *rgb = mp_text_page_row(&page, y);
+        const UBYTE *bits = mp_text_page_row(&page, y);
 
-        if (!mp_text_pwg_accept_row(defer_rows, rgb, page.same)) {
+        if (!bits || !mp_text_pwg_accept_row(defer_rows, bits, page.same)) {
             mp_text_log("MintPRINT: PRT text duplex encoder row failed");
             goto done;
         }
@@ -949,8 +1116,7 @@ done:
     return ok;
 }
 
-/* The JPEG encoder at work inside the engine, if there is one: these take
- * their rows as bits. */
+/* The JPEG encoder at work inside the engine, if there is one. */
 static MPJpegEncoder *mp_text_jpeg(int engine)
 {
     switch (engine) {
@@ -975,7 +1141,7 @@ static BOOL mp_text_write_scanline(int engine, const UBYTE *row,
         return mp_text_pwg_accept_row(FALSE, row, page->same);
     if (page->same)
         return mp_urf_write_same_scanline(&g_text_urf) ? TRUE : FALSE;
-    return mp_urf_write_scanline(&g_text_urf, row) ? TRUE : FALSE;
+    return mp_urf_write_bits_scanline(&g_text_urf, row) ? TRUE : FALSE;
 }
 
 /* Time since *since in 1/50 s, for the debug log; *since becomes now. */
@@ -994,8 +1160,9 @@ static LONG mp_text_lap(struct DateStamp *since)
 
 static BOOL mp_text_print_page(int engine, ULONG width, ULONG height,
                                ULONG dpi, ULONG left_px, ULONG cell_width,
-                               ULONG line_height, ULONG glyph_height,
+                               ULONG line_height,
                                ULONG max_columns, UBYTE *lines,
+                               UBYTE *styles,
                                UBYTE *lengths, ULONG line_count)
 {
     struct MPTextPage page;
@@ -1005,22 +1172,22 @@ static BOOL mp_text_print_page(int engine, ULONG width, ULONG height,
     struct MPIPPResult result;
     UBYTE *scratch = NULL;
     UBYTE *cache = NULL;
+    ULONG cache_blocks = 0;
+    ULONG cache_bytes = 0;
     ULONG scratch_bytes;
     ULONG y;
     LONG ipp_rc;
     BOOL ok = FALSE;
     CONST_STRPTR filename = mp_text_filename(engine);
 
-    page.plane = NULL;
-    page.rgb = NULL;
+    page.rows = NULL;
     if (!width || !height)
         return FALSE;
 
     DateStamp(&lap);
     if (!mp_text_page_init(&page, width, dpi, left_px, cell_width,
-                           line_height, glyph_height, max_columns,
-                           lines, lengths, line_count,
-                           mp_text_jpeg(engine) != NULL, FALSE))
+                           line_height, max_columns,
+                           lines, styles, lengths, line_count, FALSE))
         goto done;
 
     scratch_bytes = mp_text_scratch_size(engine, width);
@@ -1042,15 +1209,26 @@ static BOOL mp_text_print_page(int engine, ULONG width, ULONG height,
 
     /* Remembered letter shapes; without the memory it is only slower. */
     if (mp_text_jpeg(engine)) {
-        cache = (UBYTE *)AllocMem(mp_jpeg_cache_size(), MEMF_PUBLIC);
-        if (cache)
-            mp_jpeg_set_cache(mp_text_jpeg(engine), cache);
+        /* As many as fit easily: a quarter of the largest free piece. */
+        for (cache_blocks = MP_JPEG_CACHE_BLOCKS; cache_blocks >= 128UL && !cache;
+             cache_blocks >>= 1) {
+            cache_bytes = mp_jpeg_cache_size((unsigned int)cache_blocks);
+            if (cache_blocks > 128UL &&
+                cache_bytes > AvailMem(MEMF_PUBLIC | MEMF_LARGEST) / 4UL)
+                continue;
+            cache = (UBYTE *)AllocMem(cache_bytes, MEMF_PUBLIC);
+            if (cache) {
+                mp_jpeg_set_cache(mp_text_jpeg(engine), cache,
+                                  (unsigned int)cache_blocks);
+                break;
+            }
+        }
     }
 
     for (y = 0; y < height; ++y) {
-        const UBYTE *rgb = mp_text_page_row(&page, y);
+        const UBYTE *bits = mp_text_page_row(&page, y);
 
-        if (!mp_text_write_scanline(engine, rgb, &page)) {
+        if (!bits || !mp_text_write_scanline(engine, bits, &page)) {
             mp_text_log("MintPRINT: PRT text encoder row failed");
             mp_spool_job_close();
             if (!g_text_config.debug)
@@ -1101,7 +1279,7 @@ submitted:
 
 done:
     if (cache)
-        FreeMem(cache, mp_jpeg_cache_size());
+        FreeMem(cache, cache_bytes);
     if (scratch)
         FreeMem(scratch, scratch_bytes);
     mp_text_page_free(&page);
@@ -1115,6 +1293,7 @@ done:
 static BOOL mp_text_pdf_page(ULONG width, ULONG height, ULONG dpi,
                              ULONG left_px, ULONG cpi, ULONG lpi,
                              ULONG max_columns, const UBYTE *lines,
+                             const UBYTE *styles,
                              const UBYTE *lengths, ULONG line_count)
 {
     ULONG leading = 72UL / lpi;
@@ -1128,8 +1307,10 @@ static BOOL mp_text_pdf_page(ULONG width, ULONG height, ULONG dpi,
                               1200UL / cpi, leading))
         return FALSE;
     for (i = 0; i < line_count; ++i) {
-        if (!mp_pdf_text_line(&g_text_pdf, lines + i * (max_columns + 1UL),
-                              (ULONG)lengths[i]))
+        if (!mp_pdf_text_styled_line(&g_text_pdf,
+                                     lines + i * (max_columns + 1UL),
+                                     styles + i * (max_columns + 1UL),
+                                     (ULONG)lengths[i]))
             return FALSE;
     }
     return mp_pdf_page_finish(&g_text_pdf) ? TRUE : FALSE;
@@ -1145,15 +1326,15 @@ static BOOL mp_text_print_document(void)
     ULONG lpi;
     ULONG cell_width;
     ULONG line_height;
-    ULONG glyph_height;
     ULONG left_column;
     ULONG right_column;
     ULONG left_px;
     ULONG max_columns;
     ULONG max_lines;
     ULONG line_stride;
-    UBYTE *lines = NULL;
-    UBYTE *lengths = NULL;
+    UBYTE *lines = NULL;        /* the characters of a page, */
+    UBYTE *styles = NULL;       /* the style of each (behind them), */
+    UBYTE *lengths = NULL;      /* and how many are in each line */
     int engine;
     BOOL all_ok = TRUE;
     BOOL want_duplex;
@@ -1168,10 +1349,8 @@ static BOOL mp_text_print_document(void)
     lpi = mp_text_lpi();
     cell_width = (dpi + cpi / 2UL) / cpi;
     line_height = (dpi + lpi / 2UL) / lpi;
-    glyph_height = (line_height * 4UL) / 5UL;
     if (!cell_width) cell_width = 1;
     if (!line_height) line_height = 1;
-    if (!glyph_height) glyph_height = 1;
 
     left_column = (PD && PD->pd_Preferences.PrintLeftMargin) ?
                   (ULONG)PD->pd_Preferences.PrintLeftMargin : 1UL;
@@ -1206,7 +1385,7 @@ static BOOL mp_text_print_document(void)
         max_lines = 255UL;
 
     line_stride = max_columns + 1UL;
-    lines = (UBYTE *)AllocMem(max_lines * line_stride,
+    lines = (UBYTE *)AllocMem(max_lines * line_stride * 2UL,
                               MEMF_PUBLIC | MEMF_CLEAR);
     lengths = (UBYTE *)AllocMem(max_lines, MEMF_PUBLIC | MEMF_CLEAR);
     if (!lines || !lengths) {
@@ -1214,6 +1393,7 @@ static BOOL mp_text_print_document(void)
         all_ok = FALSE;
         goto done;
     }
+    styles = lines + max_lines * line_stride;
 
     engine = mp_text_engine(&g_text_config);
     /* Real two-sided output needs every page in one multi-page PWG job
@@ -1230,18 +1410,19 @@ static BOOL mp_text_print_document(void)
 
     cursor.block = g_text_head;
     cursor.offset = 0;
+    cursor.style = 0;
 
     while (mp_text_has_more(&cursor)) {
         ULONG line_count;
         ULONG i;
         BOOL form_feed;
 
-        for (i = 0; i < max_lines * line_stride; ++i)
+        for (i = 0; i < max_lines * line_stride * 2UL; ++i)
             lines[i] = 0;
         for (i = 0; i < max_lines; ++i)
             lengths[i] = 0;
 
-        line_count = mp_text_parse_page(&cursor, lines, lengths,
+        line_count = mp_text_parse_page(&cursor, lines, styles, lengths,
                                         max_lines, max_columns, &form_feed);
 
         if (!line_count && !form_feed)
@@ -1249,7 +1430,8 @@ static BOOL mp_text_print_document(void)
 
         if (g_text_config.print_to_pdf) {
             if (!mp_text_pdf_page(width, height, dpi, left_px, cpi, lpi,
-                                  max_columns, lines, lengths, line_count)) {
+                                  max_columns, lines, styles, lengths,
+                                  line_count)) {
                 all_ok = FALSE;
                 break;
             }
@@ -1257,16 +1439,16 @@ static BOOL mp_text_print_document(void)
         } else if (want_duplex) {
             if (!mp_text_print_page_duplex(width, height, dpi, left_px,
                                            cell_width, line_height,
-                                           glyph_height, max_columns,
-                                           lines, lengths, line_count,
+                                           max_columns, lines, styles,
+                                           lengths, line_count,
                                            page_count)) {
                 all_ok = FALSE;
                 break;
             }
             ++page_count;
         } else if (!mp_text_print_page(engine, width, height, dpi, left_px,
-                                       cell_width, line_height, glyph_height,
-                                       max_columns, lines, lengths,
+                                       cell_width, line_height,
+                                       max_columns, lines, styles, lengths,
                                        line_count)) {
             all_ok = FALSE;
             break;
@@ -1328,16 +1510,10 @@ VOID PRT_STDARGS TextDriverClose(struct IORequest *ior)
     if (g_text_capture_failed) {
         mp_text_log("MintPRINT: PRT text capture ran out of memory");
     } else if (g_text_seen) {
-        GfxBase = (struct GfxBase *)OpenLibrary((CONST_STRPTR)"graphics.library", 37);
-        if (!GfxBase) {
-            mp_text_log("MintPRINT: PRT text could not open graphics.library");
-        } else {
-            mp_text_log("MintPRINT: PRT text render begin");
-            if (!mp_text_print_document())
-                mp_text_log("MintPRINT: PRT text render failed");
-            CloseLibrary((struct Library *)GfxBase);
-            GfxBase = NULL;
-        }
+        mp_text_log("MintPRINT: PRT text render begin");
+        if (!mp_text_print_document())
+            mp_text_log("MintPRINT: PRT text render failed");
+        mp_text_letters_free();
     }
 
     mp_text_free_capture();

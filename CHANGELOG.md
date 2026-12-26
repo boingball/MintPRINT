@@ -12,7 +12,38 @@ Keep the full version-by-version history here. The front page and Aminet
 readme should carry only a short summary of the latest version, with a link
 to this page; replace that summary when preparing the next release.
 
-[1.4.1](#141) | [1.4.0](#140) | [1.3.4](#134) | [1.3.3](#133) | [1.3.2](#132) | [1.3.1](#131) | [1.3.0](#130) | [1.2.7](#127) | [1.2.6](#126) | [1.2.5](#125) | [1.2.4](#124) | [1.2.3](#123) | [1.2.2](#122) | [1.2.1](#121) | [1.2.0](#120) | [1.1.0](#110) | [1.0.3b](#103b) | [1.0.3](#103) | [1.0.2](#102) | [1.0.0](#100)
+[1.4.2](#142) | [1.4.1](#141) | [1.4.0](#140) | [1.3.4](#134) | [1.3.3](#133) | [1.3.2](#132) | [1.3.1](#131) | [1.3.0](#130) | [1.2.7](#127) | [1.2.6](#126) | [1.2.5](#125) | [1.2.4](#124) | [1.2.3](#123) | [1.2.2](#122) | [1.2.1](#121) | [1.2.0](#120) | [1.1.0](#110) | [1.0.3b](#103b) | [1.0.3](#103) | [1.0.2](#102) | [1.0.0](#100)
+
+## 1.4.2
+
+MintPRINT 1.4.2 makes printed text look like it came from a modern printer.
+
+- **Smooth letters.** Text sent to `PRT:` used the Amiga's 8x8 screen font,
+  enlarged: every letter was made of blocks. It is now drawn from outlines at
+  the printer's own resolution, in all formats, with every ISO Latin 1
+  character. The letters are DejaVu Sans Mono
+  ([its licence](docs/FONT-LICENSE.txt)), built into the driver: there is
+  nothing to install. Columns and lines stay where they were.
+- **Bold, italic and underline** are printed when a program asks for them with
+  the usual printer commands. Print to PDF keeps them too, and the text in its
+  files can still be searched.
+- **It is faster again.** A page of 50 lines, until the printer has it, in
+  emulation:
+
+  | | 1.4.1 | 1.4.2 |
+  |---|---|---|
+  | JPEG, 68030 | 20 s | 12 s |
+  | JPEG, stock A1200 + Fast RAM | 70 s | 56 s |
+  | PWG Raster, 68030 | 7 s | 5 s |
+  | URF, 68030 | 7 s | 5 s |
+
+- **No more unwanted empty lines and pages.** A line that exactly filled the
+  paper's width left an empty one below it, and a form feed right after a full
+  page printed an empty page.
+- **Driver revision 41.22.**
+
+Tested with a virtual printer from emulated Amigas with AmigaOS 3.1 and 3.2,
+and not yet on paper.
 
 ## 1.4.1
 

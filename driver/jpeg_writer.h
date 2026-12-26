@@ -28,6 +28,7 @@ typedef struct MPJpegEncoder {
     long divisor[2][64];        /* luma, chroma: table times AAN scale */
     int bits_rows;              /* the rows held are rows of bits */
     void *cache;                /* see mp_jpeg_set_cache() */
+    void *tables;               /* (the start of the same memory) */
     unsigned int cache_mask;
 } MPJpegEncoder;
 
@@ -49,10 +50,11 @@ int mp_jpeg_write_bits_scanline(MPJpegEncoder *enc, const unsigned char *bits);
 /* Optional, for pages written as bits (text): memory for remembered blocks,
  * mp_jpeg_cache_size() bytes, longword aligned, the caller's until the page
  * is finished.  Call it after mp_jpeg_begin().  The file is the same with or
- * without. */
-#define MP_JPEG_CACHE_BLOCKS 512
-unsigned long mp_jpeg_cache_size(void);
-void mp_jpeg_set_cache(MPJpegEncoder *enc, void *memory);
+ * without.  blocks is a power of two; a page of text has several thousand
+ * different ones. */
+#define MP_JPEG_CACHE_BLOCKS 2048
+unsigned long mp_jpeg_cache_size(unsigned int blocks);
+void mp_jpeg_set_cache(MPJpegEncoder *enc, void *memory, unsigned int blocks);
 int mp_jpeg_finish(MPJpegEncoder *enc);
 
 /* Below this line: otherwise-internal AAN forward-DCT/quantiser pieces,

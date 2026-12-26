@@ -34,6 +34,7 @@ typedef struct MPPdfEncoder {
     unsigned long file_offset;     /* running total bytes written so far */
     unsigned long obj_offset[7];   /* [1..6] - byte offset of each object, for xref */
     unsigned long image_stream_bytes;
+    unsigned long text_size;    /* of the font, in tenths of a point */
     MPJpegEncoder jpeg;
     int failed;
     /* Multi-page document state (mp_pdf_doc_*() below). Unused, and zero,
@@ -102,6 +103,9 @@ int mp_pdf_text_page_begin(MPPdfEncoder *enc, unsigned long page_w,
  * line, in order, with length 0 for a blank line. */
 int mp_pdf_text_line(MPPdfEncoder *enc, const unsigned char *text,
                      unsigned long length);
+/* A byte for each character: 1 bold, 2 italic, 4 underlined, together. */
+int mp_pdf_text_styled_line(MPPdfEncoder *enc, const unsigned char *text,
+                            const unsigned char *styles, unsigned long length);
 int mp_pdf_page_finish(MPPdfEncoder *enc);
 int mp_pdf_doc_finish(MPPdfEncoder *enc);
 

@@ -100,6 +100,8 @@ int mp_urf_begin_page(MPUrfEncoder *enc,
                       unsigned char *scratch, unsigned long scratch_size,
                       MPUrfWriteFn write_fn, void *write_ctx);
 int mp_urf_write_scanline(MPUrfEncoder *enc, const unsigned char *rgb);
+/* A row of bits, 1 for white: writes the same bytes as the RGB row. */
+int mp_urf_write_bits_scanline(MPUrfEncoder *enc, const unsigned char *bits);
 /* The row written last once more, without looking at its pixels again.
  * Fails before the first row. */
 int mp_urf_write_same_scanline(MPUrfEncoder *enc);
