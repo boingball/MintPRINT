@@ -49,6 +49,7 @@ typedef struct MPUrfEncoder {
     unsigned long width;
     unsigned long height;
     unsigned long rows_written;
+    unsigned long last_length;  /* of the encoded row still in scratch */
     unsigned long dpi;
     unsigned char *scratch;
     unsigned long scratch_size;
@@ -99,6 +100,9 @@ int mp_urf_begin_page(MPUrfEncoder *enc,
                       unsigned char *scratch, unsigned long scratch_size,
                       MPUrfWriteFn write_fn, void *write_ctx);
 int mp_urf_write_scanline(MPUrfEncoder *enc, const unsigned char *rgb);
+/* The row written last once more, without looking at its pixels again.
+ * Fails before the first row. */
+int mp_urf_write_same_scanline(MPUrfEncoder *enc);
 int mp_urf_finish(MPUrfEncoder *enc);
 
 /* Byte offset, from the start of a page's own 32-byte header, of the

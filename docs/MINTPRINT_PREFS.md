@@ -71,6 +71,18 @@ what has and hasn't been physically test-printed yet.
 The driver reloads the Active profile at the start of every graphics print. Replacing the
 printer driver binary itself still requires a reboot before testing it.
 
+## Print to PDF
+
+Tick **Print to PDF** to make the selected Unit save files instead of
+printing. **Save in** names the drawer, and **Choose...** picks one. The
+network controls, Printer Engine, Scaling, Quality, Sides and Keep Jobs are
+greyed out; their values are kept in the profile and return when the box is
+unticked. Media, Print Mode and DPI still apply.
+
+It is written as `PDF=1` and `PDF_DIR=`; the printer's own values are kept
+as `PRINTER_xxx=` lines, which the driver ignores. As with any Unit, press **Activate**
+to make it the one programs print to. See `docs/PDF_ENGINE.md`.
+
 ## Duplex
 
 Query Printer reads `sides-supported` and `document-format-supported`. The

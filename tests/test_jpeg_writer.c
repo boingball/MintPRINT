@@ -208,6 +208,84 @@ static void test_nonflat_encoder_still_uses_dct(void)
            enc.blocks_constant, enc.blocks_total);
 }
 
+/* The shortcuts for text - rows known to be white, grey blocks, remembered
+ * black and white blocks - must not change one byte of the file.  The sums
+ * are those of the files MintPRINT 1.4.0 wrote for the same pictures. */
+struct mp_sum { unsigned long sum; unsigned long bytes; };
+
+static long sum_bytes(void *ctx, const unsigned char *data, unsigned long len)
+{
+    struct mp_sum *s = (struct mp_sum *)ctx;
+    unsigned long i;
+
+    for (i = 0; i < len; ++i)
+        s->sum = (s->sum * 31UL + data[i] + 1UL) & 0xffffffffUL;
+    s->bytes += len;
+    return (long)len;
+}
+
+static void text_pixel(int kind, unsigned long x, unsigned long y,
+                       unsigned char *p)
+{
+    unsigned long line = y / 25UL, row = y % 25UL / 3UL, cell = x / 22UL;
+    unsigned long bits = (cell * 7UL + line * 13UL) % 11UL * 9377UL + row * 5UL;
+    int ink = y >= 40UL && row < 7UL && line % 3UL != 2UL &&
+              ((bits >> (x % 22UL / 3UL)) & 1UL);
+
+    p[0] = p[1] = p[2] = (unsigned char)(ink ? 0 : 255);
+    if (kind == 1 && ink) p[0] = p[1] = p[2] = (unsigned char)(x * 3UL + y);
+    if (kind == 2 && ink) p[1] = (unsigned char)(x + y * 2UL);
+}
+
+static void test_text_shortcuts(void)
+{
+    static const unsigned long expected[3] = { 1888450118UL, 620016233UL, 4143891903UL };
+    enum { W = 333, H = 251 };
+    unsigned char *scratch = (unsigned char *)malloc(mp_jpeg_scratch_size(W));
+    void *cache = malloc(mp_jpeg_cache_size());
+    unsigned char rgb[W * 3];
+    int kind, way;
+
+    assert(scratch && cache);
+    for (kind = 0; kind < 3; ++kind) {
+        for (way = 0; way < (kind ? 4 : 8); ++way) {
+            MPJpegEncoder enc;
+            struct mp_sum s = { 0, 0 };
+            unsigned long x, y;
+
+            assert(mp_jpeg_begin(&enc, W, H, scratch, mp_jpeg_scratch_size(W),
+                                 sum_bytes, &s));
+            memset(scratch, 77, mp_jpeg_scratch_size(W));
+            if (way & 1) mp_jpeg_set_cache(&enc, cache);
+            for (y = 0; y < H; ++y) {
+                unsigned char bits[(W + 7) / 8];
+                int white = 1;
+
+                memset(bits, 0, sizeof(bits));
+                for (x = 0; x < W; ++x) {
+                    text_pixel(kind, x, y, rgb + x * 3UL);
+                    if (rgb[x * 3UL] != 255 || rgb[x * 3UL + 1UL] != 255)
+                        white = 0;
+                    if (rgb[x * 3UL])
+                        bits[x >> 3] |= (unsigned char)(0x80U >> (x & 7UL));
+                }
+                assert((way & 2) && white ?
+                       mp_jpeg_write_white_scanline(&enc) :
+                       (way & 4) ? mp_jpeg_write_bits_scanline(&enc, bits) :
+                       mp_jpeg_write_scanline(&enc, rgb));
+            }
+            assert(mp_jpeg_finish(&enc));
+            if (s.sum != expected[kind])
+                printf("text picture %d, way %d: sum %lu, %lu bytes\n",
+                       kind, way, s.sum, s.bytes);
+            assert(s.sum == expected[kind]);
+        }
+    }
+    free(scratch);
+    free(cache);
+    puts("text shortcuts: files unchanged");
+}
+
 int main(void)
 {
     short block[64];
@@ -253,6 +331,7 @@ int main(void)
     test_jfif_density();
     test_flat_encoder_fast_path();
     test_nonflat_encoder_still_uses_dct();
+    test_text_shortcuts();
 
     puts("jpeg AAN/JPEG Turbo tests passed");
     return 0;

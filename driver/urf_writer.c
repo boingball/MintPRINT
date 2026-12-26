@@ -206,6 +206,7 @@ int mp_urf_begin_page(MPUrfEncoder *e,
     e->width = width;
     e->height = height;
     e->rows_written = 0;
+    e->last_length = 0;
     e->dpi = dpi ? dpi : 300UL;
     e->scratch = scratch;
     e->scratch_size = scratch_size;
@@ -226,7 +227,17 @@ int mp_urf_write_scanline(MPUrfEncoder *e, const unsigned char *rgb)
         e->failed = 1;
         return 0;
     }
+    e->last_length = encoded_length;
     if (!mp_urf_raw(e, e->scratch, encoded_length)) return 0;
+    ++e->rows_written;
+    return 1;
+}
+
+int mp_urf_write_same_scanline(MPUrfEncoder *e)
+{
+    if (!e || e->failed || !e->last_length || e->rows_written >= e->height)
+        return 0;
+    if (!mp_urf_raw(e, e->scratch, e->last_length)) return 0;
     ++e->rows_written;
     return 1;
 }

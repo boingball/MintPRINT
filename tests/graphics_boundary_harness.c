@@ -42,7 +42,7 @@ static ULONG finalized_rows, forwarded_width, mock_special;
 static void mp_log_text(const char *text) { (void)text; }
 static void mp_log_3(const char *s, LONG a, LONG b, LONG c)
 { (void)s; (void)a; (void)b; (void)c; }
-static BOOL mp_duplex_requested(void) { return duplex; }
+static BOOL mp_multipage_requested(void) { return duplex; }
 static BOOL mp_page_finalize(void)
 {
     assert(g_page_pending);

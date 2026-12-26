@@ -215,6 +215,8 @@ void mp_config_defaults(struct MPConfig *cfg)
     cfg->spool_keep = FALSE;
     cfg->capture_only = FALSE;
     cfg->capture_path[0] = 0;
+    cfg->print_to_pdf = FALSE;
+    mp_cfg_copy(cfg->pdf_dir, sizeof(cfg->pdf_dir), "RAM:");
     cfg->margin_left_100mm = 0;
     cfg->margin_right_100mm = 0;
     cfg->margin_top_100mm = 0;
@@ -397,6 +399,19 @@ LONG mp_config_load(struct MPConfig *cfg)
             cfg->spool_keep = (value[0] == '0') ? FALSE : TRUE;
             continue;
         }
+        if (mp_cfg_starts(g_config_line, "PDF=")) {
+            cfg->print_to_pdf = (g_config_line[4] == '1') ? TRUE : FALSE;
+            continue;
+        }
+        if (mp_cfg_starts(g_config_line, "PDF_DIR=")) {
+            value = g_config_line + 8;
+            /* A full path only: the spool Process has no current directory
+             * that would mean anything to the user. */
+            for (n = 0; value[n] && value[n] != ':'; ++n) { /* find ':' */ }
+            if (n && value[n] == ':')
+                mp_cfg_copy(cfg->pdf_dir, sizeof(cfg->pdf_dir), value);
+            continue;
+        }
         if (mp_cfg_starts(g_config_line, "CAPTURE_ONLY=")) {
             value = g_config_line + 13;
             cfg->capture_only = (value[0] == '0') ? FALSE : TRUE;
@@ -455,6 +470,13 @@ LONG mp_config_load(struct MPConfig *cfg)
         cfg->debug = TRUE;
         mp_cfg_copy(cfg->spool, sizeof(cfg->spool), "RAM");
         cfg->spool_keep = FALSE;
+    }
+
+    if (cfg->capture_only) cfg->print_to_pdf = FALSE;
+    if (cfg->print_to_pdf) {
+        mp_cfg_copy(cfg->engine, sizeof(cfg->engine), "pdf");
+        cfg->host[0] = 0;
+        cfg->sides[0] = 0;
     }
 
     /* Config loading already runs inside MintPRINT's dedicated spool

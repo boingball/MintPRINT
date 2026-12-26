@@ -127,6 +127,10 @@ int mp_pdf_begin(MPPdfEncoder *e, unsigned long width, unsigned long height,
     e->file_offset = 0;
     e->image_stream_bytes = 0;
     e->failed = 0;
+    e->page_table = 0;
+    e->page_capacity = 0;
+    e->page_count = 0;
+    e->page_open = 0;
     if (!dpi) dpi = 300UL;
 
     /* MediaBox in points (1/72in), from pixels at the capture DPI -
@@ -238,5 +242,306 @@ int mp_pdf_finish(MPPdfEncoder *e)
     if (!mp_pdf_uint(e, xref_offset)) return 0;
     if (!mp_pdf_lit(e, "\n%%EOF\n")) return 0;
 
+    return !e->failed;
+}
+
+/* ------------------------------------------------------------------- *
+ * Multi-page documents - see pdf_writer.h.
+ * ------------------------------------------------------------------- */
+
+#define MP_PDF_PAGE_NONE  0
+#define MP_PDF_PAGE_IMAGE 1
+#define MP_PDF_PAGE_TEXT  2
+
+/* First of the four object numbers belonging to a 0-based page. */
+#define MP_PDF_PAGE_OBJ(page) (4UL + (page) * MP_PDF_PAGE_WORDS)
+
+static int mp_pdf_obj_open(MPPdfEncoder *e, unsigned long number)
+{
+    if (!mp_pdf_uint(e, number)) return 0;
+    return mp_pdf_lit(e, " 0 obj\n");
+}
+
+/* Starts one of the current page's four objects, recording where it is. */
+static int mp_pdf_page_obj(MPPdfEncoder *e, unsigned long which)
+{
+    unsigned long page = e->page_count - 1UL;
+
+    e->page_table[page * MP_PDF_PAGE_WORDS + which] = e->file_offset;
+    return mp_pdf_obj_open(e, MP_PDF_PAGE_OBJ(page) + which);
+}
+
+int mp_pdf_doc_begin(MPPdfEncoder *e, unsigned long *page_table,
+                     unsigned long page_capacity,
+                     MPPdfWriteFn write_fn, void *write_ctx)
+{
+    /* The comment line of high-bit bytes marks the file as binary for
+     * transfer programs, as the PDF specification recommends. */
+    static const unsigned char binary_mark[6] = {
+        '%', 0xe2, 0xe3, 0xcf, 0xd3, '\n'
+    };
+
+    if (!e || !page_table || !page_capacity || !write_fn) return 0;
+
+    e->width = 0;
+    e->height = 0;
+    e->write_fn = write_fn;
+    e->write_ctx = write_ctx;
+    e->file_offset = 0;
+    e->image_stream_bytes = 0;
+    e->failed = 0;
+    e->page_table = page_table;
+    e->page_capacity = page_capacity;
+    e->page_count = 0;
+    e->page_open = MP_PDF_PAGE_NONE;
+
+    if (!mp_pdf_lit(e, "%PDF-1.4\n")) return 0;
+    if (!mp_pdf_raw(e, binary_mark, 6UL)) return 0;
+
+    e->obj_offset[1] = e->file_offset;
+    if (!mp_pdf_lit(e, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"))
+        return 0;
+    e->obj_offset[3] = e->file_offset;
+    return mp_pdf_lit(e, "3 0 obj\n<< /Type /Font /Subtype /Type1"
+                         " /BaseFont /Courier /Encoding /WinAnsiEncoding >>"
+                         "\nendobj\n");
+}
+
+void mp_pdf_doc_set_table(MPPdfEncoder *e, unsigned long *page_table,
+                          unsigned long page_capacity)
+{
+    if (!e || !page_table || page_capacity < e->page_count) return;
+    e->page_table = page_table;
+    e->page_capacity = page_capacity;
+}
+
+static int mp_pdf_page_common(MPPdfEncoder *e, unsigned long page_w,
+                              unsigned long page_h, int kind)
+{
+    unsigned long base;
+
+    if (!e || e->failed || !e->page_table || e->page_open || !page_w ||
+        !page_h || e->page_count >= e->page_capacity)
+        return 0;
+
+    ++e->page_count;
+    base = MP_PDF_PAGE_OBJ(e->page_count - 1UL);
+    e->page_open = kind;
+    e->image_stream_bytes = 0;
+
+    if (!mp_pdf_page_obj(e, 0UL)) return 0;
+    if (!mp_pdf_lit(e, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ")) return 0;
+    if (!mp_pdf_uint(e, page_w)) return 0;
+    if (!mp_pdf_lit(e, " ")) return 0;
+    if (!mp_pdf_uint(e, page_h)) return 0;
+    if (kind == MP_PDF_PAGE_IMAGE) {
+        if (!mp_pdf_lit(e, "] /Resources << /XObject << /Im0 ")) return 0;
+        if (!mp_pdf_uint(e, base + 2UL)) return 0;
+        if (!mp_pdf_lit(e, " 0 R >> >> /Contents ")) return 0;
+    } else {
+        if (!mp_pdf_lit(e, "] /Resources << /Font << /F0 3 0 R >> >>"
+                           " /Contents ")) return 0;
+    }
+    if (!mp_pdf_uint(e, base + 1UL)) return 0;
+    return mp_pdf_lit(e, " 0 R >>\nendobj\n");
+}
+
+int mp_pdf_image_page_begin(MPPdfEncoder *e, unsigned long width,
+                            unsigned long height, unsigned long dpi,
+                            unsigned long page_w, unsigned long page_h,
+                            unsigned long left,
+                            unsigned char *scratch,
+                            unsigned long scratch_size)
+{
+    unsigned long pdf_w, pdf_h, bottom, clen, digits;
+    char tmp[10];
+
+    if (!e || !width || !height || width > 65535UL || height > 65535UL ||
+        !scratch)
+        return 0;
+    if (!dpi) dpi = 300UL;
+    pdf_w = (width * 72UL) / dpi;
+    pdf_h = (height * 72UL) / dpi;
+    if (!pdf_w) pdf_w = 1UL;
+    if (!pdf_h) pdf_h = 1UL;
+    e->width = width;
+    e->height = height;
+
+    if (page_w < pdf_w || page_h < pdf_h) {
+        page_w = pdf_w;
+        page_h = pdf_h;
+    }
+    if (left > page_w - pdf_w) left = page_w - pdf_w;
+    bottom = page_h - pdf_h;
+
+    if (!mp_pdf_page_common(e, page_w, page_h, MP_PDF_PAGE_IMAGE)) return 0;
+
+    /* "<w> 0 0 <h> <left> <bottom> cm\n/Im0 Do\n" - see mp_pdf_begin() for
+     * why the scale is in points and not the raster's pixels. */
+    digits = (unsigned long)mp_pdf_uint_to_buf(tmp, pdf_w);
+    digits += (unsigned long)mp_pdf_uint_to_buf(tmp, pdf_h);
+    digits += (unsigned long)mp_pdf_uint_to_buf(tmp, left);
+    digits += (unsigned long)mp_pdf_uint_to_buf(tmp, bottom);
+    clen = digits + 5UL + 1UL + 1UL + 4UL + 8UL;
+    if (!mp_pdf_page_obj(e, 1UL)) return 0;
+    if (!mp_pdf_lit(e, "<< /Length ")) return 0;
+    if (!mp_pdf_uint(e, clen)) return 0;
+    if (!mp_pdf_lit(e, " >>\nstream\n")) return 0;
+    if (!mp_pdf_uint(e, pdf_w)) return 0;
+    if (!mp_pdf_lit(e, " 0 0 ")) return 0;
+    if (!mp_pdf_uint(e, pdf_h)) return 0;
+    if (!mp_pdf_lit(e, " ")) return 0;
+    if (!mp_pdf_uint(e, left)) return 0;
+    if (!mp_pdf_lit(e, " ")) return 0;
+    if (!mp_pdf_uint(e, bottom)) return 0;
+    if (!mp_pdf_lit(e, " cm\n/Im0 Do\n")) return 0;
+    if (!mp_pdf_lit(e, "endstream\nendobj\n")) return 0;
+
+    if (!mp_pdf_page_obj(e, 2UL)) return 0;
+    if (!mp_pdf_lit(e, "<< /Type /XObject /Subtype /Image /Width ")) return 0;
+    if (!mp_pdf_uint(e, width)) return 0;
+    if (!mp_pdf_lit(e, " /Height ")) return 0;
+    if (!mp_pdf_uint(e, height)) return 0;
+    if (!mp_pdf_lit(e, " /ColorSpace /DeviceRGB /BitsPerComponent 8"
+                       " /Filter /DCTDecode /Length ")) return 0;
+    if (!mp_pdf_uint(e, MP_PDF_PAGE_OBJ(e->page_count - 1UL) + 3UL)) return 0;
+    if (!mp_pdf_lit(e, " 0 R >>\nstream\n")) return 0;
+
+    if (!mp_jpeg_begin_dpi(&e->jpeg, width, height, dpi,
+                           scratch, scratch_size,
+                           mp_pdf_jpeg_write_fn, e)) {
+        e->failed = 1;
+        return 0;
+    }
+    return !e->failed;
+}
+
+static int mp_pdf_text_raw(MPPdfEncoder *e, const unsigned char *p,
+                           unsigned long n)
+{
+    if (!mp_pdf_raw(e, p, n)) return 0;
+    e->image_stream_bytes += n;
+    return 1;
+}
+
+static int mp_pdf_text_lit(MPPdfEncoder *e, const char *s)
+{
+    return mp_pdf_text_raw(e, (const unsigned char *)s, mp_pdf_strlen(s));
+}
+
+static int mp_pdf_text_uint(MPPdfEncoder *e, unsigned long v)
+{
+    char buf[10];
+    int n = mp_pdf_uint_to_buf(buf, v);
+    return mp_pdf_text_raw(e, (const unsigned char *)buf, (unsigned long)n);
+}
+
+int mp_pdf_text_page_begin(MPPdfEncoder *e, unsigned long page_w,
+                           unsigned long page_h, unsigned long left,
+                           unsigned long first_baseline,
+                           unsigned long font_tenths, unsigned long leading)
+{
+    if (!mp_pdf_page_common(e, page_w, page_h, MP_PDF_PAGE_TEXT)) return 0;
+
+    /* No image: keep the numbering uniform with an explicit null object. */
+    if (!mp_pdf_page_obj(e, 2UL)) return 0;
+    if (!mp_pdf_lit(e, "null\nendobj\n")) return 0;
+
+    if (!mp_pdf_page_obj(e, 1UL)) return 0;
+    if (!mp_pdf_lit(e, "<< /Length ")) return 0;
+    if (!mp_pdf_uint(e, MP_PDF_PAGE_OBJ(e->page_count - 1UL) + 3UL)) return 0;
+    if (!mp_pdf_lit(e, " 0 R >>\nstream\n")) return 0;
+
+    if (!mp_pdf_text_lit(e, "BT\n/F0 ")) return 0;
+    if (!mp_pdf_text_uint(e, font_tenths / 10UL)) return 0;
+    if (!mp_pdf_text_lit(e, ".")) return 0;
+    if (!mp_pdf_text_uint(e, font_tenths % 10UL)) return 0;
+    if (!mp_pdf_text_lit(e, " Tf\n")) return 0;
+    if (!mp_pdf_text_uint(e, leading)) return 0;
+    if (!mp_pdf_text_lit(e, " TL\n")) return 0;
+    if (!mp_pdf_text_uint(e, left)) return 0;
+    if (!mp_pdf_text_lit(e, " ")) return 0;
+    if (!mp_pdf_text_uint(e, page_h > first_baseline ?
+                                 page_h - first_baseline : 0UL)) return 0;
+    return mp_pdf_text_lit(e, " Td\n");
+}
+
+int mp_pdf_text_line(MPPdfEncoder *e, const unsigned char *text,
+                     unsigned long length)
+{
+    unsigned long i;
+    unsigned long start = 0;
+
+    if (!e || e->failed || e->page_open != MP_PDF_PAGE_TEXT) return 0;
+    if (!text || !length) return mp_pdf_text_lit(e, "T*\n");
+
+    if (!mp_pdf_text_lit(e, "(")) return 0;
+    for (i = 0; i < length; ++i) {
+        if (text[i] == '(' || text[i] == ')' || text[i] == '\\') {
+            if (!mp_pdf_text_raw(e, text + start, i - start)) return 0;
+            if (!mp_pdf_text_lit(e, "\\")) return 0;
+            start = i;
+        }
+    }
+    if (!mp_pdf_text_raw(e, text + start, length - start)) return 0;
+    return mp_pdf_text_lit(e, ") Tj T*\n");
+}
+
+int mp_pdf_page_finish(MPPdfEncoder *e)
+{
+    if (!e || e->failed || !e->page_open) return 0;
+
+    if (e->page_open == MP_PDF_PAGE_IMAGE) {
+        if (!mp_jpeg_finish(&e->jpeg)) {
+            e->failed = 1;
+            return 0;
+        }
+    } else {
+        if (!mp_pdf_text_lit(e, "ET\n")) return 0;
+    }
+    if (!mp_pdf_lit(e, "\nendstream\nendobj\n")) return 0;
+    if (!mp_pdf_page_obj(e, 3UL)) return 0;
+    if (!mp_pdf_uint(e, e->image_stream_bytes)) return 0;
+    if (!mp_pdf_lit(e, "\nendobj\n")) return 0;
+    e->page_open = MP_PDF_PAGE_NONE;
+    return 1;
+}
+
+int mp_pdf_doc_finish(MPPdfEncoder *e)
+{
+    unsigned long xref_offset;
+    unsigned long objects;
+    unsigned long i;
+
+    if (!e || e->failed || !e->page_table || e->page_open || !e->page_count)
+        return 0;
+
+    e->obj_offset[2] = e->file_offset;
+    if (!mp_pdf_lit(e, "2 0 obj\n<< /Type /Pages /Count ")) return 0;
+    if (!mp_pdf_uint(e, e->page_count)) return 0;
+    if (!mp_pdf_lit(e, " /Kids [")) return 0;
+    for (i = 0; i < e->page_count; ++i) {
+        if (!mp_pdf_lit(e, (i & 7UL) ? " " : "\n")) return 0;
+        if (!mp_pdf_uint(e, MP_PDF_PAGE_OBJ(i))) return 0;
+        if (!mp_pdf_lit(e, " 0 R")) return 0;
+    }
+    if (!mp_pdf_lit(e, "\n] >>\nendobj\n")) return 0;
+
+    objects = MP_PDF_PAGE_OBJ(e->page_count);
+    xref_offset = e->file_offset;
+    if (!mp_pdf_lit(e, "xref\n0 ")) return 0;
+    if (!mp_pdf_uint(e, objects)) return 0;
+    if (!mp_pdf_lit(e, "\n")) return 0;
+    if (!mp_pdf_xref_entry(e, 0UL, 1)) return 0;
+    for (i = 1UL; i <= 3UL; ++i)
+        if (!mp_pdf_xref_entry(e, e->obj_offset[i], 0)) return 0;
+    for (i = 0; i < e->page_count * MP_PDF_PAGE_WORDS; ++i)
+        if (!mp_pdf_xref_entry(e, e->page_table[i], 0)) return 0;
+
+    if (!mp_pdf_lit(e, "trailer\n<< /Size ")) return 0;
+    if (!mp_pdf_uint(e, objects)) return 0;
+    if (!mp_pdf_lit(e, " /Root 1 0 R >>\nstartxref\n")) return 0;
+    if (!mp_pdf_uint(e, xref_offset)) return 0;
+    if (!mp_pdf_lit(e, "\n%%EOF\n")) return 0;
     return !e->failed;
 }

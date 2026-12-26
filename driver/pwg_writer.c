@@ -277,6 +277,7 @@ int mp_pwg_begin_page(MPPwgEncoder *e,
     e->height = height;
     e->bytes_per_line = width * 3UL;
     e->rows_written = 0;
+    e->last_length = 0;
     e->dpi = dpi ? dpi : 300UL;
     e->duplex = duplex ? 1UL : 0UL;
     e->tumble = tumble ? 1UL : 0UL;
@@ -314,7 +315,19 @@ int mp_pwg_encode_scanline(MPPwgEncoder *e, const unsigned char *rgb,
         e->failed = 1;
         return 0;
     }
+    e->last_length = *encoded_length;
     *encoded = e->scratch;
+    return 1;
+}
+
+int mp_pwg_encode_same_scanline(MPPwgEncoder *e,
+                                const unsigned char **encoded,
+                                unsigned long *encoded_length)
+{
+    if (!e || e->failed || !encoded || !encoded_length || !e->last_length ||
+        e->rows_written >= e->height) return 0;
+    *encoded = e->scratch;
+    *encoded_length = e->last_length;
     return 1;
 }
 

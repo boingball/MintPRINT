@@ -24,6 +24,7 @@
 #include <graphics/gfxbase.h>
 #include <graphics/rastport.h>
 #include <graphics/text.h>
+#include <proto/dos.h>
 #include <proto/exec.h>
 #include <proto/graphics.h>
 
@@ -31,6 +32,7 @@
 #include "jpeg_writer.h"
 #include "pwg_writer.h"
 #include "pdf_writer.h"
+#include "pdf_job.h"
 #include "postscript_writer.h"
 #include "urf_writer.h"
 #include "ipp_client.h"
@@ -471,14 +473,6 @@ static ULONG mp_text_parse_page(struct MPTextCursor *cursor,
     return line;
 }
 
-static BOOL mp_text_bit(struct BitMap *bitmap, ULONG x, ULONG y)
-{
-    UBYTE *row;
-
-    row = (UBYTE *)bitmap->Planes[0] + y * (ULONG)bitmap->BytesPerRow;
-    return (row[x >> 3] & (UBYTE)(0x80U >> (x & 7UL))) ? TRUE : FALSE;
-}
-
 static BOOL mp_text_begin_encoder(int engine, ULONG width, ULONG height,
                                   UBYTE *scratch, ULONG scratch_bytes)
 {
@@ -513,22 +507,6 @@ static BOOL mp_text_begin_encoder(int engine, ULONG width, ULONG height,
             return mp_jpeg_begin_dpi(&g_text_jpeg, width, height, dpi,
                                      scratch, scratch_bytes,
                                      mp_text_file_write, NULL) ? TRUE : FALSE;
-    }
-}
-
-static BOOL mp_text_write_scanline(int engine, const UBYTE *rgb)
-{
-    switch (engine) {
-        case MP_TEXT_ENGINE_PWG:
-            return mp_pwg_write_scanline(&g_text_pwg, rgb) ? TRUE : FALSE;
-        case MP_TEXT_ENGINE_PDF:
-            return mp_pdf_write_scanline(&g_text_pdf, rgb) ? TRUE : FALSE;
-        case MP_TEXT_ENGINE_POSTSCRIPT:
-            return mp_postscript_write_scanline(&g_text_postscript, rgb) ? TRUE : FALSE;
-        case MP_TEXT_ENGINE_URF:
-            return mp_urf_write_scanline(&g_text_urf, rgb) ? TRUE : FALSE;
-        default:
-            return mp_jpeg_write_scanline(&g_text_jpeg, rgb) ? TRUE : FALSE;
     }
 }
 
@@ -572,20 +550,25 @@ static void mp_text_pwg_close_aux(void)
 /* Appends one already-PWG-encoded row to the deferred backside store
  * (length-prefixed the same way driver_core.c's mp_pwg_accept_row() does),
  * or writes it straight through when no reordering is needed. */
-static BOOL mp_text_pwg_accept_row(BOOL defer, const UBYTE *rgb)
+static BOOL mp_text_pwg_accept_row(BOOL defer, const UBYTE *rgb, BOOL same)
 {
     const unsigned char *encoded;
     unsigned long encoded_length;
     UBYTE be[4];
 
+    if (same ? !mp_pwg_encode_same_scanline(&g_text_pwg, &encoded,
+                                            &encoded_length) :
+               !mp_pwg_encode_scanline(&g_text_pwg, rgb, &encoded,
+                                       &encoded_length))
+        return FALSE;
+
     if (!defer)
-        return mp_pwg_write_scanline(&g_text_pwg, rgb) ? TRUE : FALSE;
+        return mp_pwg_write_encoded_scanline(&g_text_pwg, encoded,
+                                             encoded_length) ? TRUE : FALSE;
 
     if (!g_text_pwg_aux_open ||
-        !mp_pwg_encode_scanline(&g_text_pwg, rgb, &encoded, &encoded_length) ||
-        encoded_length > 0xffffffffUL - 4UL - g_text_pwg_aux_bytes) {
+        encoded_length > 0xffffffffUL - 4UL - g_text_pwg_aux_bytes)
         return FALSE;
-    }
 
     be[0] = (UBYTE)(encoded_length >> 24);
     be[1] = (UBYTE)(encoded_length >> 16);
@@ -600,7 +583,7 @@ static BOOL mp_text_pwg_accept_row(BOOL defer, const UBYTE *rgb)
 }
 
 /* Replays rows stored by mp_text_pwg_accept_row() in reverse, turning the
- * forward render order this file's row loop needs (see mp_text_bit()'s
+ * forward render order this file's row loop needs (see mp_text_page_row()'s
  * dependency on ascending rows within a text line, in
  * mp_text_print_page_duplex() below) into the reversed feed order a
  * two-sided-*'s reverse-side sheet needs on the wire. Byte-for-byte the
@@ -651,6 +634,220 @@ static BOOL mp_text_pwg_replay_backside(ULONG rows, UBYTE *scratch,
     return TRUE;
 }
 
+/* The rows of one page of text.  A page is mostly empty paper, and each of
+ * the font's few rows is repeated several times to make a letter the right
+ * size, so a row is only drawn when it differs from the one before.  Filling
+ * and drawing every one of the 3508 rows of an A4 page separately took
+ * minutes on a 68020 or 68030. */
+#define MP_TEXT_MAX_GLYPH 128   /* pixels: 1200 dpi at 10 a inch needs 90 */
+struct MPTextPage {
+    struct RastPort rp;
+    struct BitMap bitmap;
+    struct TextFont *font;
+    PLANEPTR plane;
+    BOOL packed;                /* rows are bits, for the JPEG encoder */
+    const UBYTE *last;          /* the row returned last */
+    BOOL white;                 /* it is empty paper */
+    BOOL same;                  /* it is the one before it once more */
+    UBYTE *rgb;                 /* the ink row, then a white row */
+    ULONG rgb_bytes;
+    ULONG width;
+    ULONG source_width;
+    ULONG source_height;
+    ULONG top_margin;
+    ULONG left_px;
+    ULONG cell_width;
+    ULONG glyph_width;
+    ULONG glyph_xoff;
+    ULONG glyph_top;
+    ULONG glyph_height;
+    ULONG line_height;
+    ULONG max_columns;
+    const UBYTE *lines;
+    const UBYTE *lengths;
+    ULONG line_count;
+    ULONG drawn_line;           /* the line in the bitmap, */
+    ULONG drawn_row;            /* and its row in the ink row */
+    BOOL reverse;
+    UBYTE column[MP_TEXT_MAX_GLYPH];    /* the font's column of each pixel */
+};
+
+#define MP_TEXT_NOT_DRAWN 0xffffffffUL
+
+static void mp_text_whiten(UBYTE *p, ULONG bytes)
+{
+    ULONG *w = (ULONG *)p;      /* (from AllocMem: aligned) */
+
+    while (bytes >= 4UL) { *w++ = 0xffffffffUL; bytes -= 4UL; }
+    p = (UBYTE *)w;
+    while (bytes--) *p++ = 255;
+}
+
+static void mp_text_page_free(struct MPTextPage *page)
+{
+    if (page->rgb)
+        FreeMem(page->rgb, page->rgb_bytes * 2UL);
+    if (page->plane)
+        FreeRaster(page->plane, page->source_width, page->source_height);
+    page->rgb = NULL;
+    page->plane = NULL;
+}
+
+/* Clean up with mp_text_page_free(), whatever this returns. */
+static BOOL mp_text_page_init(struct MPTextPage *page, ULONG width, ULONG dpi,
+                              ULONG left_px, ULONG cell_width,
+                              ULONG line_height, ULONG glyph_height,
+                              ULONG max_columns, const UBYTE *lines,
+                              const UBYTE *lengths, ULONG line_count,
+                              BOOL packed, BOOL reverse)
+{
+    ULONG i;
+
+    page->plane = NULL;
+    page->rgb = NULL;
+    if (!GfxBase || !GfxBase->DefaultFont || !width || !line_height)
+        return FALSE;
+
+    if ((cell_width * 3UL) / 4UL > MP_TEXT_MAX_GLYPH)
+        return FALSE;
+
+    page->font = GfxBase->DefaultFont;
+    page->source_height = (ULONG)page->font->tf_YSize;
+    page->source_width = max_columns * (ULONG)page->font->tf_XSize;
+    if (!page->source_width || !page->source_height)
+        return FALSE;
+
+    InitBitMap(&page->bitmap, 1, (LONG)page->source_width,
+               (LONG)page->source_height);
+    page->plane = AllocRaster(page->source_width, page->source_height);
+    if (!page->plane)
+        return FALSE;
+    page->bitmap.Planes[0] = page->plane;
+
+    InitRastPort(&page->rp);
+    page->rp.BitMap = &page->bitmap;
+    SetFont(&page->rp, page->font);
+    SetAPen(&page->rp, 1);
+    SetBPen(&page->rp, 0);
+    SetDrMd(&page->rp, JAM1);
+
+    page->width = width;
+    page->packed = packed;
+    page->rgb_bytes = ((packed ? (width + 7UL) >> 3 : width * 3UL) + 3UL) &
+                      ~3UL;
+    page->rgb = (UBYTE *)AllocMem(page->rgb_bytes * 2UL, MEMF_PUBLIC);
+    if (!page->rgb)
+        return FALSE;
+    mp_text_whiten(page->rgb, page->rgb_bytes * 2UL);
+
+    page->top_margin = dpi / 4UL;
+    page->left_px = left_px;
+    page->cell_width = cell_width;
+    page->glyph_width = (cell_width * 3UL) / 4UL;
+    if (!page->glyph_width)
+        page->glyph_width = 1;
+    for (i = 0; i < page->glyph_width; ++i)
+        page->column[i] = (UBYTE)((i * (ULONG)page->font->tf_XSize) /
+                                  page->glyph_width);
+    page->glyph_xoff = (cell_width > page->glyph_width) ?
+                       (cell_width - page->glyph_width) / 2UL : 0;
+    page->line_height = line_height;
+    page->glyph_height = glyph_height;
+    page->glyph_top = (line_height > glyph_height) ?
+                      (line_height - glyph_height) / 2UL : 0;
+    page->max_columns = max_columns;
+    page->lines = lines;
+    page->lengths = lengths;
+    page->line_count = line_count;
+    page->drawn_line = MP_TEXT_NOT_DRAWN;
+    page->drawn_row = MP_TEXT_NOT_DRAWN;
+    page->last = NULL;
+    page->reverse = reverse;
+    return TRUE;
+}
+
+/* Row y of the page, as RGB or bits; page->white and page->same tell what the
+ * caller may skip.  It may not write to the row: the next one is often the
+ * same. */
+static const UBYTE *mp_text_page_row(struct MPTextPage *page, ULONG y)
+{
+    ULONG line_index;
+    ULONG inside;
+    ULONG source_y;
+    ULONG count;
+    ULONG char_index;
+    ULONG src_base;
+    ULONG x;
+    const UBYTE *bits;
+    const UBYTE *before = page->last;
+
+    page->white = TRUE;
+    page->same = before == page->rgb + page->rgb_bytes;
+    page->last = page->rgb + page->rgb_bytes;
+    if (y < page->top_margin)
+        return page->last;
+    line_index = (y - page->top_margin) / page->line_height;
+    inside = (y - page->top_margin) % page->line_height;
+    if (line_index >= page->line_count || !page->lengths[line_index] ||
+        inside < page->glyph_top ||
+        inside >= page->glyph_top + page->glyph_height)
+        return page->last;
+
+    page->white = FALSE;
+    page->same = FALSE;
+    page->last = page->rgb;
+    count = (ULONG)page->lengths[line_index];
+    source_y = ((inside - page->glyph_top) * page->source_height) /
+               page->glyph_height;
+    if (page->drawn_line != line_index) {
+        SetRast(&page->rp, 0);
+        Move(&page->rp, 0, (LONG)page->font->tf_Baseline);
+        Text(&page->rp,
+             (CONST_STRPTR)(page->lines +
+                            line_index * (page->max_columns + 1UL)), count);
+        WaitBlit();
+        page->drawn_line = line_index;
+        page->drawn_row = MP_TEXT_NOT_DRAWN;
+    }
+    if (page->drawn_row == source_y) {
+        page->same = before == page->rgb;
+        return page->rgb;
+    }
+
+    mp_text_whiten(page->rgb, page->rgb_bytes);
+    bits = (const UBYTE *)page->plane +
+           source_y * (ULONG)page->bitmap.BytesPerRow;
+    x = page->left_px + page->glyph_xoff;
+    src_base = 0;
+    for (char_index = 0; char_index < count; ++char_index) {
+        ULONG gx;
+
+        for (gx = 0; gx < page->glyph_width; ++gx) {
+            ULONG src_x = src_base + page->column[gx];
+            ULONG out_x = x + gx;
+
+            if (!(bits[src_x >> 3] & (UBYTE)(0x80U >> (src_x & 7UL))))
+                continue;
+            if (out_x >= page->width)
+                break;
+            if (page->packed) {
+                page->rgb[out_x >> 3] &= (UBYTE)~(0x80U >> (out_x & 7UL));
+            } else {
+                UBYTE *out = page->rgb + out_x * 3UL;
+                out[0] = 0;
+                out[1] = 0;
+                out[2] = 0;
+            }
+        }
+        x += page->cell_width;
+        src_base += (ULONG)page->font->tf_XSize;
+    }
+    if (page->reverse)
+        mp_pwg_reverse_rgb_row(page->rgb, page->width);
+    page->drawn_row = source_y;
+    return page->rgb;
+}
+
 /* Duplex counterpart of mp_text_print_page(): renders one PWG page into the
  * job file that mp_text_print_document() keeps open across every page of
  * the document (instead of one independent per-page job), so the whole
@@ -666,17 +863,9 @@ static BOOL mp_text_print_page_duplex(ULONG width, ULONG height, ULONG dpi,
                                       UBYTE *lengths, ULONG line_count,
                                       ULONG page_index)
 {
-    struct BitMap bitmap;
-    struct RastPort rp;
-    struct TextFont *font;
-    PLANEPTR plane = NULL;
-    UBYTE *rgb = NULL;
+    struct MPTextPage page;
     UBYTE *scratch = NULL;
-    ULONG rgb_bytes;
     ULONG scratch_bytes;
-    ULONG source_width;
-    ULONG source_height;
-    ULONG top_margin;
     ULONG y;
     BOOL ok = FALSE;
     BOOL backside;
@@ -686,32 +875,10 @@ static BOOL mp_text_print_page_duplex(ULONG width, ULONG height, ULONG dpi,
     LONG cross_feed = 1;
     LONG feed = 1;
 
-    if (!GfxBase || !GfxBase->DefaultFont || !width || !height)
+    page.plane = NULL;
+    page.rgb = NULL;
+    if (!width || !height)
         return FALSE;
-
-    font = GfxBase->DefaultFont;
-    source_height = (ULONG)font->tf_YSize;
-    source_width = max_columns * (ULONG)font->tf_XSize;
-    if (!source_width || !source_height)
-        return FALSE;
-
-    InitBitMap(&bitmap, 1, (LONG)source_width, (LONG)source_height);
-    plane = AllocRaster((ULONG)source_width, (ULONG)source_height);
-    if (!plane)
-        goto done;
-    bitmap.Planes[0] = plane;
-
-    InitRastPort(&rp);
-    rp.BitMap = &bitmap;
-    SetFont(&rp, font);
-    SetAPen(&rp, 1);
-    SetBPen(&rp, 0);
-    SetDrMd(&rp, JAM1);
-
-    rgb_bytes = width * 3UL;
-    rgb = (UBYTE *)AllocMem(rgb_bytes, MEMF_PUBLIC);
-    if (!rgb)
-        goto done;
 
     scratch_bytes = mp_pwg_scratch_size(width);
     if (!scratch_bytes)
@@ -727,6 +894,12 @@ static BOOL mp_text_print_page_duplex(ULONG width, ULONG height, ULONG dpi,
                                   g_text_config.pwg_sheet_back,
                                   &cross_feed, &feed);
     defer_rows = backside && feed < 0;
+
+    if (!mp_text_page_init(&page, width, dpi, left_px, cell_width,
+                           line_height, glyph_height, max_columns,
+                           lines, lengths, line_count, FALSE, cross_feed < 0))
+        goto done;
+
     write_sync = (page_index == 0UL);
 
     if (!mp_pwg_begin_page(&g_text_pwg, width, height, 0, 0, dpi,
@@ -745,80 +918,10 @@ static BOOL mp_text_print_page_duplex(ULONG width, ULONG height, ULONG dpi,
         }
     }
 
-    top_margin = dpi / 4UL;
-
     for (y = 0; y < height; ++y) {
-        ULONG i;
-        LONG rel_y = (LONG)y - (LONG)top_margin;
+        const UBYTE *rgb = mp_text_page_row(&page, y);
 
-        for (i = 0; i < rgb_bytes; ++i)
-            rgb[i] = 255;
-
-        if (rel_y >= 0 && line_height &&
-            (ULONG)rel_y / line_height < line_count) {
-            ULONG line_index = (ULONG)rel_y / line_height;
-            ULONG inside = (ULONG)rel_y % line_height;
-            ULONG glyph_top = (line_height > glyph_height) ?
-                              (line_height - glyph_height) / 2UL : 0;
-
-            if (inside == glyph_top) {
-                UBYTE *line = lines + line_index * (max_columns + 1UL);
-                SetRast(&rp, 0);
-                if (lengths[line_index]) {
-                    Move(&rp, 0, (LONG)font->tf_Baseline);
-                    Text(&rp, (CONST_STRPTR)line, (ULONG)lengths[line_index]);
-                    WaitBlit();
-                }
-            }
-
-            if (inside >= glyph_top && inside < glyph_top + glyph_height &&
-                lengths[line_index]) {
-                ULONG source_y = ((inside - glyph_top) * source_height) /
-                                 glyph_height;
-                ULONG char_index;
-                ULONG glyph_width = (cell_width * 3UL) / 4UL;
-                ULONG glyph_xoff;
-
-                if (!glyph_width)
-                    glyph_width = 1;
-                glyph_xoff = (cell_width > glyph_width) ?
-                             (cell_width - glyph_width) / 2UL : 0;
-
-                for (char_index = 0;
-                     char_index < (ULONG)lengths[line_index];
-                     ++char_index) {
-                    ULONG gx;
-                    ULONG out_base = left_px + char_index * cell_width;
-                    ULONG src_base = char_index * (ULONG)font->tf_XSize;
-
-                    if (out_base >= width)
-                        break;
-
-                    for (gx = 0; gx < glyph_width; ++gx) {
-                        ULONG out_x = out_base + glyph_xoff + gx;
-                        ULONG src_x;
-                        ULONG out;
-
-                        if (out_x >= width)
-                            break;
-                        src_x = src_base +
-                                (gx * (ULONG)font->tf_XSize) / glyph_width;
-                        if (src_x < source_width &&
-                            mp_text_bit(&bitmap, src_x, source_y)) {
-                            out = out_x * 3UL;
-                            rgb[out] = 0;
-                            rgb[out + 1UL] = 0;
-                            rgb[out + 2UL] = 0;
-                        }
-                    }
-                }
-            }
-        }
-
-        if (cross_feed < 0)
-            mp_pwg_reverse_rgb_row(rgb, width);
-
-        if (!mp_text_pwg_accept_row(defer_rows, rgb)) {
+        if (!mp_text_pwg_accept_row(defer_rows, rgb, page.same)) {
             mp_text_log("MintPRINT: PRT text duplex encoder row failed");
             goto done;
         }
@@ -842,11 +945,51 @@ done:
         mp_text_pwg_close_aux();
     if (scratch)
         FreeMem(scratch, scratch_bytes);
-    if (rgb)
-        FreeMem(rgb, rgb_bytes);
-    if (plane)
-        FreeRaster(plane, (ULONG)source_width, (ULONG)source_height);
+    mp_text_page_free(&page);
     return ok;
+}
+
+/* The JPEG encoder at work inside the engine, if there is one: these take
+ * their rows as bits. */
+static MPJpegEncoder *mp_text_jpeg(int engine)
+{
+    switch (engine) {
+        case MP_TEXT_ENGINE_JPEG: return &g_text_jpeg;
+        case MP_TEXT_ENGINE_PDF: return &g_text_pdf.jpeg;
+        case MP_TEXT_ENGINE_POSTSCRIPT: return &g_text_postscript.jpeg;
+        default: return NULL;
+    }
+}
+
+static BOOL mp_text_write_scanline(int engine, const UBYTE *row,
+                                   const struct MPTextPage *page)
+{
+    MPJpegEncoder *jpeg = mp_text_jpeg(engine);
+
+    if (jpeg) {
+        if (page->white)
+            return mp_jpeg_write_white_scanline(jpeg) ? TRUE : FALSE;
+        return mp_jpeg_write_bits_scanline(jpeg, row) ? TRUE : FALSE;
+    }
+    if (engine == MP_TEXT_ENGINE_PWG)
+        return mp_text_pwg_accept_row(FALSE, row, page->same);
+    if (page->same)
+        return mp_urf_write_same_scanline(&g_text_urf) ? TRUE : FALSE;
+    return mp_urf_write_scanline(&g_text_urf, row) ? TRUE : FALSE;
+}
+
+/* Time since *since in 1/50 s, for the debug log; *since becomes now. */
+static LONG mp_text_lap(struct DateStamp *since)
+{
+    struct DateStamp now;
+    LONG ticks;
+
+    DateStamp(&now);
+    ticks = ((now.ds_Days - since->ds_Days) * 1440L +
+             (now.ds_Minute - since->ds_Minute)) * 60L * TICKS_PER_SECOND +
+            now.ds_Tick - since->ds_Tick;
+    *since = now;
+    return ticks;
 }
 
 static BOOL mp_text_print_page(int engine, ULONG width, ULONG height,
@@ -855,49 +998,29 @@ static BOOL mp_text_print_page(int engine, ULONG width, ULONG height,
                                ULONG max_columns, UBYTE *lines,
                                UBYTE *lengths, ULONG line_count)
 {
-    struct BitMap bitmap;
-    struct RastPort rp;
-    struct TextFont *font;
+    struct MPTextPage page;
+    struct DateStamp lap;
+    LONG render_ticks;
     struct MPConfig submit_config;
     struct MPIPPResult result;
-    PLANEPTR plane = NULL;
-    UBYTE *rgb = NULL;
     UBYTE *scratch = NULL;
-    ULONG rgb_bytes;
+    UBYTE *cache = NULL;
     ULONG scratch_bytes;
-    ULONG source_width;
-    ULONG source_height;
-    ULONG top_margin;
     ULONG y;
     LONG ipp_rc;
     BOOL ok = FALSE;
     CONST_STRPTR filename = mp_text_filename(engine);
 
-    if (!GfxBase || !GfxBase->DefaultFont || !width || !height)
+    page.plane = NULL;
+    page.rgb = NULL;
+    if (!width || !height)
         return FALSE;
 
-    font = GfxBase->DefaultFont;
-    source_height = (ULONG)font->tf_YSize;
-    source_width = max_columns * (ULONG)font->tf_XSize;
-    if (!source_width || !source_height)
-        return FALSE;
-
-    InitBitMap(&bitmap, 1, (LONG)source_width, (LONG)source_height);
-    plane = AllocRaster((ULONG)source_width, (ULONG)source_height);
-    if (!plane)
-        goto done;
-    bitmap.Planes[0] = plane;
-
-    InitRastPort(&rp);
-    rp.BitMap = &bitmap;
-    SetFont(&rp, font);
-    SetAPen(&rp, 1);
-    SetBPen(&rp, 0);
-    SetDrMd(&rp, JAM1);
-
-    rgb_bytes = width * 3UL;
-    rgb = (UBYTE *)AllocMem(rgb_bytes, MEMF_PUBLIC);
-    if (!rgb)
+    DateStamp(&lap);
+    if (!mp_text_page_init(&page, width, dpi, left_px, cell_width,
+                           line_height, glyph_height, max_columns,
+                           lines, lengths, line_count,
+                           mp_text_jpeg(engine) != NULL, FALSE))
         goto done;
 
     scratch_bytes = mp_text_scratch_size(engine, width);
@@ -917,77 +1040,17 @@ static BOOL mp_text_print_page(int engine, ULONG width, ULONG height,
         goto done;
     }
 
-    top_margin = dpi / 4UL;
+    /* Remembered letter shapes; without the memory it is only slower. */
+    if (mp_text_jpeg(engine)) {
+        cache = (UBYTE *)AllocMem(mp_jpeg_cache_size(), MEMF_PUBLIC);
+        if (cache)
+            mp_jpeg_set_cache(mp_text_jpeg(engine), cache);
+    }
 
     for (y = 0; y < height; ++y) {
-        ULONG i;
-        LONG rel_y = (LONG)y - (LONG)top_margin;
+        const UBYTE *rgb = mp_text_page_row(&page, y);
 
-        for (i = 0; i < rgb_bytes; ++i)
-            rgb[i] = 255;
-
-        if (rel_y >= 0 && line_height &&
-            (ULONG)rel_y / line_height < line_count) {
-            ULONG line_index = (ULONG)rel_y / line_height;
-            ULONG inside = (ULONG)rel_y % line_height;
-            ULONG glyph_top = (line_height > glyph_height) ?
-                              (line_height - glyph_height) / 2UL : 0;
-
-            if (inside == glyph_top) {
-                UBYTE *line = lines + line_index * (max_columns + 1UL);
-                SetRast(&rp, 0);
-                if (lengths[line_index]) {
-                    Move(&rp, 0, (LONG)font->tf_Baseline);
-                    Text(&rp, (CONST_STRPTR)line, (ULONG)lengths[line_index]);
-                    WaitBlit();
-                }
-            }
-
-            if (inside >= glyph_top && inside < glyph_top + glyph_height &&
-                lengths[line_index]) {
-                ULONG source_y = ((inside - glyph_top) * source_height) /
-                                 glyph_height;
-                ULONG char_index;
-                ULONG glyph_width = (cell_width * 3UL) / 4UL;
-                ULONG glyph_xoff;
-
-                if (!glyph_width)
-                    glyph_width = 1;
-                glyph_xoff = (cell_width > glyph_width) ?
-                             (cell_width - glyph_width) / 2UL : 0;
-
-                for (char_index = 0;
-                     char_index < (ULONG)lengths[line_index];
-                     ++char_index) {
-                    ULONG gx;
-                    ULONG out_base = left_px + char_index * cell_width;
-                    ULONG src_base = char_index * (ULONG)font->tf_XSize;
-
-                    if (out_base >= width)
-                        break;
-
-                    for (gx = 0; gx < glyph_width; ++gx) {
-                        ULONG out_x = out_base + glyph_xoff + gx;
-                        ULONG src_x;
-                        ULONG out;
-
-                        if (out_x >= width)
-                            break;
-                        src_x = src_base +
-                                (gx * (ULONG)font->tf_XSize) / glyph_width;
-                        if (src_x < source_width &&
-                            mp_text_bit(&bitmap, src_x, source_y)) {
-                            out = out_x * 3UL;
-                            rgb[out] = 0;
-                            rgb[out + 1UL] = 0;
-                            rgb[out + 2UL] = 0;
-                        }
-                    }
-                }
-            }
-        }
-
-        if (!mp_text_write_scanline(engine, rgb)) {
+        if (!mp_text_write_scanline(engine, rgb, &page)) {
             mp_text_log("MintPRINT: PRT text encoder row failed");
             mp_spool_job_close();
             if (!g_text_config.debug)
@@ -1005,6 +1068,7 @@ static BOOL mp_text_print_page(int engine, ULONG width, ULONG height,
     }
 
     mp_spool_job_close();
+    render_ticks = mp_text_lap(&lap);
 
     submit_config = g_text_config;
     /* This one-page-per-IPP-job route is only reached for engines that don't
@@ -1017,6 +1081,12 @@ static BOOL mp_text_print_page(int engine, ULONG width, ULONG height,
 
     ipp_rc = mp_spool_ipp_submit(&submit_config, filename,
                                  mp_text_format(engine), &result);
+    /* Where the time of a slow page went: here, or in the printer. */
+    MintPRINTLogNumbers("PRT text page lines/render/send (1/50 s)",
+                        (LONG)line_count, render_ticks, mp_text_lap(&lap));
+    MintPRINTLogNumbers("PRT text IPP result error/http/status",
+                        result.error, result.http_status,
+                        (LONG)result.ipp_status);
     if (ipp_rc != 0) {
         mp_text_log("MintPRINT: PRT text IPP submission failed");
         goto submitted;
@@ -1030,13 +1100,39 @@ submitted:
         mp_spool_job_delete(filename);
 
 done:
+    if (cache)
+        FreeMem(cache, mp_jpeg_cache_size());
     if (scratch)
         FreeMem(scratch, scratch_bytes);
-    if (rgb)
-        FreeMem(rgb, rgb_bytes);
-    if (plane)
-        FreeRaster(plane, (ULONG)source_width, (ULONG)source_height);
+    mp_text_page_free(&page);
     return ok;
+}
+
+/* Print to PDF: one page of real Courier text. The same page geometry as
+ * the raster path (quarter-inch top margin, the pitch and spacing from
+ * Printer Preferences) expressed in points. Courier's advance is 0.6 of its
+ * size, so 120/cpi points gives exactly one character cell per column. */
+static BOOL mp_text_pdf_page(ULONG width, ULONG height, ULONG dpi,
+                             ULONG left_px, ULONG cpi, ULONG lpi,
+                             ULONG max_columns, const UBYTE *lines,
+                             const UBYTE *lengths, ULONG line_count)
+{
+    ULONG leading = 72UL / lpi;
+    ULONG i;
+
+    if (!mp_pdf_job_begin(&g_text_pdf, &g_text_config) ||
+        !mp_pdf_job_text_page(&g_text_pdf, (width * 72UL + dpi / 2UL) / dpi,
+                              (height * 72UL + dpi / 2UL) / dpi,
+                              (left_px * 72UL) / dpi,
+                              18UL + (leading * 4UL) / 5UL,
+                              1200UL / cpi, leading))
+        return FALSE;
+    for (i = 0; i < line_count; ++i) {
+        if (!mp_pdf_text_line(&g_text_pdf, lines + i * (max_columns + 1UL),
+                              (ULONG)lengths[i]))
+            return FALSE;
+    }
+    return mp_pdf_page_finish(&g_text_pdf) ? TRUE : FALSE;
 }
 
 static BOOL mp_text_print_document(void)
@@ -1151,7 +1247,14 @@ static BOOL mp_text_print_document(void)
         if (!line_count && !form_feed)
             break;
 
-        if (want_duplex) {
+        if (g_text_config.print_to_pdf) {
+            if (!mp_text_pdf_page(width, height, dpi, left_px, cpi, lpi,
+                                  max_columns, lines, lengths, line_count)) {
+                all_ok = FALSE;
+                break;
+            }
+            ++page_count;
+        } else if (want_duplex) {
             if (!mp_text_print_page_duplex(width, height, dpi, left_px,
                                            cell_width, line_height,
                                            glyph_height, max_columns,
@@ -1168,6 +1271,13 @@ static BOOL mp_text_print_document(void)
             all_ok = FALSE;
             break;
         }
+    }
+
+    if (g_text_config.print_to_pdf) {
+        if (!mp_pdf_job_end(&g_text_pdf, all_ok && page_count > 0))
+            all_ok = FALSE;
+        else
+            mp_text_log("MintPRINT: PRT text saved as PDF");
     }
 
     if (want_duplex) {

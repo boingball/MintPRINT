@@ -23,6 +23,12 @@ typedef struct MPJpegEncoder {
     int dc_cb;
     int dc_cr;
     int failed;
+    unsigned long white_rows;   /* rows of this block row, all white so far */
+    int white_dc;               /* the DC value of white */
+    long divisor[2][64];        /* luma, chroma: table times AAN scale */
+    int bits_rows;              /* the rows held are rows of bits */
+    void *cache;                /* see mp_jpeg_set_cache() */
+    unsigned int cache_mask;
 } MPJpegEncoder;
 
 unsigned long mp_jpeg_scratch_size(unsigned long width);
@@ -34,6 +40,19 @@ int mp_jpeg_begin(MPJpegEncoder *enc, unsigned long width, unsigned long height,
                   unsigned char *scratch, unsigned long scratch_size,
                   MPJpegWriteFn write_fn, void *write_ctx);
 int mp_jpeg_write_scanline(MPJpegEncoder *enc, const unsigned char *rgb);
+/* The same as writing a scanline of 255s, for next to nothing. */
+int mp_jpeg_write_white_scanline(MPJpegEncoder *enc);
+/* The same for a row of black and white only, one bit a pixel: set is white,
+ * the first pixel is bit 7.  Much faster than RGB.  Within 16 rows, counted
+ * from the top of the page, use one kind of row (white rows go with both). */
+int mp_jpeg_write_bits_scanline(MPJpegEncoder *enc, const unsigned char *bits);
+/* Optional, for pages written as bits (text): memory for remembered blocks,
+ * mp_jpeg_cache_size() bytes, longword aligned, the caller's until the page
+ * is finished.  Call it after mp_jpeg_begin().  The file is the same with or
+ * without. */
+#define MP_JPEG_CACHE_BLOCKS 512
+unsigned long mp_jpeg_cache_size(void);
+void mp_jpeg_set_cache(MPJpegEncoder *enc, void *memory);
 int mp_jpeg_finish(MPJpegEncoder *enc);
 
 /* Below this line: otherwise-internal AAN forward-DCT/quantiser pieces,
