@@ -12,7 +12,43 @@ Keep the full version-by-version history here. The front page and Aminet
 readme should carry only a short summary of the latest version, with a link
 to this page; replace that summary when preparing the next release.
 
-[1.4.0](#140) | [1.3.4](#134) | [1.3.3](#133) | [1.3.2](#132) | [1.3.1](#131) | [1.3.0](#130) | [1.2.7](#127) | [1.2.6](#126) | [1.2.5](#125) | [1.2.4](#124) | [1.2.3](#123) | [1.2.2](#122) | [1.2.1](#121) | [1.2.0](#120) | [1.1.0](#110) | [1.0.3b](#103b) | [1.0.3](#103) | [1.0.2](#102) | [1.0.0](#100)
+[1.4.1](#141) | [1.4.0](#140) | [1.3.4](#134) | [1.3.3](#133) | [1.3.2](#132) | [1.3.1](#131) | [1.3.0](#130) | [1.2.7](#127) | [1.2.6](#126) | [1.2.5](#125) | [1.2.4](#124) | [1.2.3](#123) | [1.2.2](#122) | [1.2.1](#121) | [1.2.0](#120) | [1.1.0](#110) | [1.0.3b](#103b) | [1.0.3](#103) | [1.0.2](#102) | [1.0.0](#100)
+
+## 1.4.1
+
+MintPRINT 1.4.1 makes printing text practical on ordinary Amigas. WhatIFF?
+issue 5.22 reported that printing from MultiView left "Printing..." on the
+screen, slowed the Amiga down and sent nothing. It was not stuck: it was
+working out the page.
+
+- **Text is about nine times faster, in every format.** Every one of an A4
+  page's 3508 rows was drawn from scratch as 24-bit colour and then examined
+  pixel by pixel. A row is now drawn only when it differs from the one before,
+  the JPEG encoder takes black and white rows as bits and remembers the letter
+  shapes it has already encoded, and empty paper costs next to nothing.
+  One page of 50 lines, until the printer has it, in emulation:
+
+  | | 1.3.4 | 1.4.0 | 1.4.1 |
+  |---|---|---|---|
+  | JPEG, 68030 | 166 s | 107 s | 20 s |
+  | JPEG, stock A1200 + Fast RAM | 625 s | | 70 s |
+  | PWG Raster, 68030 | 62 s | | 7 s |
+  | URF, 68030 | 58 s | | 7 s |
+
+- **JPEG pictures take about half the time** (33 to 13 s on a 68030, 120 to
+  63 s on a stock A1200, for a 320x200 picture in 16 colours): rounding no
+  longer needs a division for each coefficient, and grey areas skip the colour
+  work.
+- **The files are the same as before, byte for byte,** in every format; the
+  tests compare them with 1.4.0's.
+- **A limit on the whole answer.** Each read of the printer's answer had a
+  time limit, but a printer that sent its answer a byte at a time could hold
+  the printing program for good. The answer now has two minutes in all.
+- **More in the debug log:** for each page of text, how long it took to work
+  out and how long to send, and the printer's answer.
+- **The mock printer can misbehave** (`tools/mock_ipp_printer.py --answer`),
+  and changing a header now rebuilds everything that uses it.
+- **Driver revision 41.21.**
 
 ## 1.4.0
 

@@ -31,6 +31,16 @@ MintPrint Settings for setup, discovery and test printing.
 <img width="525" height="327" alt="image" src="https://github.com/user-attachments/assets/ba4cfd1f-8b0f-4aee-91b9-a6b221712ca5" />
 
 
+## What's new in 1.4.1
+
+- **Text prints about nine times faster** in every format: a page took ten
+  minutes on a stock A1200 and nearly three on a 68030, and now takes about 70
+  and 20 seconds (JPEG, measured in emulation). JPEG pictures take about half
+  the time. The pages are exactly the same.
+- **A printer that answers too slowly can no longer hold up a program** for
+  good.
+- **Driver revision 41.21.**
+
 ## What's new in 1.4.0
 
 - **Print to PDF:** tick one box in MintPrint Settings and a Unit saves PDF

@@ -12,6 +12,15 @@ The helper does two jobs:
 Example:
     python tools/mock_ipp_printer.py --port 8631 --output-dir ipp-captures
 
+--answer makes it misbehave after it has received a document, as real
+printers have done: the printing program must get control back every time.
+  ok       answers at once (the default)
+  busy     server-error-busy, every time
+  reject   client-error-document-format-not-supported
+  silent   never answers, and keeps the connection open
+  trickle  one byte of the answer every five seconds
+  drop     closes the connection without an answer
+
 Point MintPRINT at the PC's LAN address, port 8631, path /ipp/print, then
 press Query once in MintPrint Settings before selecting the test options.
 """
@@ -167,6 +176,28 @@ class MintPrintHandler(BaseHTTPRequestHandler):
         self.wfile.flush()
         self.close_connection = True
 
+    def _answer_job(self, request):
+        answer = self.server.answer
+        if answer == "drop":
+            self.close_connection = True
+        elif answer == "silent":
+            time.sleep(900)
+            self.close_connection = True
+        elif answer == "busy":
+            self._send_ipp(_ipp_header(request, 0x0507) + b"\x03")
+        elif answer == "reject":
+            self._send_ipp(_ipp_header(request, 0x040A) + b"\x03")
+        elif answer == "trickle":
+            self.close_connection = True
+            for byte in (b"HTTP/1.1 200 OK\r\nContent-Type: application/ipp\r\n"
+                         b"Content-Length: 9\r\n\r\n"
+                         + _successful_ok_response(request)):
+                self.wfile.write(struct.pack("B", byte))
+                self.wfile.flush()
+                time.sleep(5)
+        else:
+            self._send_ipp(_successful_ok_response(request))
+
     def do_POST(self):
         started = time.perf_counter()
         length_text = self.headers.get("Content-Length")
@@ -230,7 +261,11 @@ class MintPrintHandler(BaseHTTPRequestHandler):
             print("Saved: %s" % output_path)
             sys.stdout.flush()
 
-            self._send_ipp(_successful_ok_response(body))
+            try:
+                self._answer_job(body)
+            except (OSError, IOError) as error:
+                print("The driver closed the connection: %s" % error)
+                sys.stdout.flush()
 
             if self.server.once:
                 self.server.stop_after_request = True
@@ -242,10 +277,12 @@ class MintPrintHandler(BaseHTTPRequestHandler):
 
 
 class MintPrintHTTPServer(HTTPServer):
-    def __init__(self, address, handler, output_dir, once=False):
+    def __init__(self, address, handler, output_dir, once=False,
+                 answer="ok"):
         HTTPServer.__init__(self, address, handler)
         self.output_dir = output_dir
         self.once = once
+        self.answer = answer
         self.stop_after_request = False
         self.job_number = 0
 
@@ -262,13 +299,19 @@ def main():
     parser.add_argument(
         "--once", action="store_true", help="exit after one captured Print-Job"
     )
+    parser.add_argument(
+        "--answer", default="ok",
+        choices=("ok", "busy", "reject", "silent", "trickle", "drop"),
+        help="how to answer a Print-Job"
+    )
     args = parser.parse_args()
 
     if not os.path.isdir(args.output_dir):
         os.makedirs(args.output_dir)
 
     server = MintPrintHTTPServer(
-        (args.bind, args.port), MintPrintHandler, args.output_dir, args.once
+        (args.bind, args.port), MintPrintHandler, args.output_dir, args.once,
+        args.answer
     )
     print("MintPRINT mock IPP printer listening on %s:%d" % (args.bind, args.port))
     print("MintPRINT path can remain /ipp/print (all POST paths are accepted).")

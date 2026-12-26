@@ -2,7 +2,7 @@ Short:        IPP/AirPrint driver and setup tool
 Author:       Darren Banfi (boingball)
 Uploader:     boingball@gmail.com
 Type:         driver/print
-Version:      1.4.0
+Version:      1.4.1
 Requires:     68000+; AmigaOS 2.04+; TCP/IP stack providing bsdsocket.library
 Architecture: m68k-amigaos >= 2.04
 
@@ -226,6 +226,19 @@ cross-project collaboration: sharing compatibility findings and pointers to
 relevant fixes, allowing MintPRINT's implementation to be compared against
 AmiAirPrint, and helping identify gaps in classic application and printer
 compatibility.
+
+What's new in 1.4.1
+-------------------
+
+  - Text prints about nine times faster in every format. One page took ten
+    minutes on a stock A1200 and nearly three on a 68030, with the Amiga busy
+    all the time and "Printing..." on the screen: it now takes about 70 and
+    20 seconds (JPEG, measured in emulation), less in PWG Raster and URF.
+    Thanks to WhatIFF? magazine for the report.
+  - JPEG pictures take about half the time. Pages look exactly the same.
+  - A printer that answers too slowly can no longer hold up a program for
+    good: MintPRINT gives up two minutes after the page was sent.
+  - Driver revision 41.21.
 
 What's new in 1.4.0
 -------------------

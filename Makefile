@@ -97,46 +97,50 @@ $(DRIVER_BUILD):
 $(DRIVER31_BUILD):
 	mkdir -p $@
 
+# Every object depends on every header: the encoders' structures are laid out
+# in them, and a caller compiled with an old size reserves too little.
+DRIVER_HEADERS := $(wildcard driver/*.h src/*.h)
+
 $(DRIVER_BUILD)/printertag.o: driver/printertag.s | $(DRIVER_BUILD)
 	$(CC) -m68000 -c $< -o $@
 
-$(DRIVER_BUILD)/driver_core.o: driver/driver_core.c | $(DRIVER_BUILD)
+$(DRIVER_BUILD)/driver_core.o: driver/driver_core.c $(DRIVER_HEADERS) | $(DRIVER_BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(DRIVER_BUILD)/command_table.o: driver/command_table.c | $(DRIVER_BUILD)
+$(DRIVER_BUILD)/command_table.o: driver/command_table.c $(DRIVER_HEADERS) | $(DRIVER_BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(DRIVER_BUILD)/config.o: driver/config.c driver/config.h | $(DRIVER_BUILD)
+$(DRIVER_BUILD)/config.o: driver/config.c $(DRIVER_HEADERS) | $(DRIVER_BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(DRIVER_BUILD)/media_size.o: driver/media_size.c driver/media_size.h | $(DRIVER_BUILD)
+$(DRIVER_BUILD)/media_size.o: driver/media_size.c $(DRIVER_HEADERS) | $(DRIVER_BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(DRIVER_BUILD)/jpeg_writer.o: driver/jpeg_writer.c driver/jpeg_writer.h | $(DRIVER_BUILD)
+$(DRIVER_BUILD)/jpeg_writer.o: driver/jpeg_writer.c $(DRIVER_HEADERS) | $(DRIVER_BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(DRIVER_BUILD)/pwg_writer.o: driver/pwg_writer.c driver/pwg_writer.h | $(DRIVER_BUILD)
+$(DRIVER_BUILD)/pwg_writer.o: driver/pwg_writer.c $(DRIVER_HEADERS) | $(DRIVER_BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(DRIVER_BUILD)/pdf_writer.o: driver/pdf_writer.c driver/pdf_writer.h driver/jpeg_writer.h | $(DRIVER_BUILD)
+$(DRIVER_BUILD)/pdf_writer.o: driver/pdf_writer.c $(DRIVER_HEADERS) | $(DRIVER_BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(DRIVER_BUILD)/pdf_job.o: driver/pdf_job.c driver/pdf_job.h driver/pdf_writer.h driver/spool.h driver/config.h | $(DRIVER_BUILD)
+$(DRIVER_BUILD)/pdf_job.o: driver/pdf_job.c $(DRIVER_HEADERS) | $(DRIVER_BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(DRIVER_BUILD)/postscript_writer.o: driver/postscript_writer.c driver/postscript_writer.h driver/jpeg_writer.h | $(DRIVER_BUILD)
+$(DRIVER_BUILD)/postscript_writer.o: driver/postscript_writer.c $(DRIVER_HEADERS) | $(DRIVER_BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(DRIVER_BUILD)/urf_writer.o: driver/urf_writer.c driver/urf_writer.h | $(DRIVER_BUILD)
+$(DRIVER_BUILD)/urf_writer.o: driver/urf_writer.c $(DRIVER_HEADERS) | $(DRIVER_BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(DRIVER_BUILD)/ipp_client.o: driver/ipp_client.c driver/ipp_client.h src/http_response.h | $(DRIVER_BUILD)
+$(DRIVER_BUILD)/ipp_client.o: driver/ipp_client.c $(DRIVER_HEADERS) | $(DRIVER_BUILD)
 	$(CC) $(CFLAGS) -Isrc -c $< -o $@
 
-$(DRIVER_BUILD)/http_response.o: src/http_response.c src/http_response.h | $(DRIVER_BUILD)
+$(DRIVER_BUILD)/http_response.o: src/http_response.c $(DRIVER_HEADERS) | $(DRIVER_BUILD)
 	$(CC) $(CFLAGS) -Isrc -c $< -o $@
 
-$(DRIVER_BUILD)/spool.o: driver/spool.c driver/spool.h | $(DRIVER_BUILD)
+$(DRIVER_BUILD)/spool.o: driver/spool.c $(DRIVER_HEADERS) | $(DRIVER_BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(DRIVER_OUT): $(DRIVER_BUILD)/printertag.o $(DRIVER_BUILD)/driver_core.o $(DRIVER_BUILD)/command_table.o $(DRIVER_BUILD)/config.o $(DRIVER_BUILD)/media_size.o $(DRIVER_BUILD)/jpeg_writer.o $(DRIVER_BUILD)/pwg_writer.o $(DRIVER_BUILD)/pdf_writer.o $(DRIVER_BUILD)/pdf_job.o $(DRIVER_BUILD)/postscript_writer.o $(DRIVER_BUILD)/urf_writer.o $(DRIVER_BUILD)/ipp_client.o $(DRIVER_BUILD)/http_response.o $(DRIVER_BUILD)/spool.o
@@ -156,11 +160,11 @@ $(DRIVER_OUT): $(DRIVER_BUILD)/printertag.o $(DRIVER_BUILD)/driver_core.o $(DRIV
 $(DRIVER31_BUILD)/printertag.o: driver/printertag_classic.s | $(DRIVER31_BUILD)
 	$(CC) -m68000 -c $< -o $@
 
-$(DRIVER31_BUILD)/driver_core.o: driver/driver_core.c | $(DRIVER31_BUILD)
+$(DRIVER31_BUILD)/driver_core.o: driver/driver_core.c $(DRIVER_HEADERS) | $(DRIVER31_BUILD)
 	$(CC) $(CFLAGS) -DRender=MintPRINT_RenderCore \
 		-DMINTPRINT_CLASSIC_GUNS -c $< -o $@
 
-$(DRIVER31_BUILD)/classic_render_shim.o: driver/classic_render_shim.c | $(DRIVER31_BUILD)
+$(DRIVER31_BUILD)/classic_render_shim.o: driver/classic_render_shim.c $(DRIVER_HEADERS) | $(DRIVER31_BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(DRIVER31_OUT): $(DRIVER31_BUILD)/printertag.o $(DRIVER31_BUILD)/classic_render_shim.o $(DRIVER31_BUILD)/driver_core.o $(DRIVER_BUILD)/command_table.o $(DRIVER_BUILD)/config.o $(DRIVER_BUILD)/media_size.o $(DRIVER_BUILD)/jpeg_writer.o $(DRIVER_BUILD)/pwg_writer.o $(DRIVER_BUILD)/pdf_writer.o $(DRIVER_BUILD)/pdf_job.o $(DRIVER_BUILD)/postscript_writer.o $(DRIVER_BUILD)/urf_writer.o $(DRIVER_BUILD)/ipp_client.o $(DRIVER_BUILD)/http_response.o $(DRIVER_BUILD)/spool.o

@@ -214,12 +214,22 @@ void mp_fdct(const short *block, long *out)
     for (i = 0; i < 8; ++i) mp_fdct_pass(out, i, 8);
 }
 
-int mp_quantize_aan(long raw, int q, long aan_scale)
+static int mp_quantize_by(long raw, long den)
 {
     long num = raw * 2048L;
-    long den = (long)q * aan_scale;
+    long half = den >> 1;
+
+    /* Most coefficients round to zero.  Find that out without the division:
+     * this driver is built for the 68000, where a 32-bit division is a
+     * library call. */
+    if (num < half && num > -half) return 0;
     if (num < 0) return (int)(-(((-num) + den / 2) / den));
     return (int)((num + den / 2) / den);
+}
+
+int mp_quantize_aan(long raw, int q, long aan_scale)
+{
+    return mp_quantize_by(raw, (long)q * aan_scale);
 }
 
 static int mp_emit_dc(MPJpegEncoder *e, int diff)
@@ -256,11 +266,96 @@ static int mp_block_constant(const short *samples, short *value_out)
     return 1;
 }
 
-static int mp_encode_block(MPJpegEncoder *e, const short *samples,
-                           const unsigned char *qtable, int *dc_pred)
+/* Remembered blocks of pure black and white, which is what text is made of:
+ * the same few letter shapes, at the same few offsets, hundreds of times on
+ * a page.  An entry holds the finished code bits of the 63 AC coefficients,
+ * so a block seen before needs no transform, no 64 quantisations and no
+ * coding, and comes out bit for bit the same. */
+#define MP_JPEG_AC_WORDS 73     /* 63 symbols of at most 18 bits, and one */
+struct MPJpegCacheEntry {
+    unsigned char key[8];       /* one bit a pixel, set = white */
+    short used;
+    short dc;
+    short bits;
+    unsigned short word[MP_JPEG_AC_WORDS];
+};
+
+/* Bits of an AC coefficient: into the entry, all at once later, or out. */
+static int mp_put_ac(MPJpegEncoder *e, struct MPJpegCacheEntry *c,
+                     unsigned int bits, int count)
 {
+    unsigned short *w;
+    unsigned long v;
+    int at;
+
+    if (!c) return mp_put_bits(e, bits, count);
+    w = c->word + (c->bits >> 4);
+    at = c->bits & 15;
+    v = (unsigned long)bits << (32 - count - at);
+    if (at) w[0] |= (unsigned short)(v >> 16);
+    else w[0] = (unsigned short)(v >> 16);
+    w[1] = (unsigned short)(v & 0xffffUL);
+    c->bits = (short)(c->bits + count);
+    return 1;
+}
+
+static struct MPJpegCacheEntry *mp_cache_slot(MPJpegEncoder *e,
+                                              const unsigned char *key)
+{
+    unsigned int h = 0;
+    int i;
+
+    for (i = 0; i < 8; ++i) h = (h * 5U + (h >> 11) + key[i]) & 0xffffU;
+    h ^= h >> 6;
+    return (struct MPJpegCacheEntry *)e->cache + (h & e->cache_mask);
+}
+
+static int mp_encode_cached(MPJpegEncoder *e, const struct MPJpegCacheEntry *c,
+                            int *dc_pred)
+{
+    int diff = c->dc - *dc_pred;
+    int left = c->bits;
+    const unsigned short *w = c->word;
+
+    *dc_pred = c->dc;
+    if (!mp_emit_dc(e, diff)) return 0;
+    /* Whole words at a time: the bits waiting in the encoder stay as many as
+     * they are, and two bytes go out. */
+    if (left >= 16) {
+        int waiting = e->bit_count;
+        unsigned long acc = e->bit_acc & ((1UL << waiting) - 1UL);
+
+        for (; left >= 16; left -= 16) {
+            unsigned int b;
+
+            if (e->out_used + 4UL > sizeof(e->outbuf) && !mp_flush_out(e))
+                return 0;
+            acc = (acc << 16) | *w++;
+            b = (unsigned int)((acc >> (waiting + 8)) & 255UL);
+            e->outbuf[e->out_used++] = (unsigned char)b;
+            if (b == 255U) e->outbuf[e->out_used++] = 0;
+            b = (unsigned int)((acc >> waiting) & 255UL);
+            e->outbuf[e->out_used++] = (unsigned char)b;
+            if (b == 255U) e->outbuf[e->out_used++] = 0;
+            acc &= (1UL << waiting) - 1UL;
+        }
+        e->bit_acc = acc;
+        if (e->out_used == sizeof(e->outbuf) && !mp_flush_out(e)) return 0;
+    }
+    return left ? mp_put_bits(e, (unsigned int)*w >> (16 - left), left) :
+                  !e->failed;
+}
+
+/* key: where to remember the block's bits (it was looked for already and is
+ * not there); NULL for a block that is not only black and white. */
+static int mp_encode_block(MPJpegEncoder *e, const short *samples,
+                           const unsigned char *qtable, int *dc_pred,
+                           const unsigned char *key)
+{
+    struct MPJpegCacheEntry *c = 0;
     long coeff[64];
     int qcoeff[64];
+    const long *den;
     int k, run;
     int dc, diff;
     short constant_value;
@@ -283,15 +378,26 @@ static int mp_encode_block(MPJpegEncoder *e, const short *samples,
         return mp_emit_ac_symbol(e, 0, 0);
     }
 
+    if (key) {
+        c = mp_cache_slot(e, key);
+        for (k = 0; k < 8; ++k) c->key[k] = key[k];
+        c->used = 0;            /* not until it is complete */
+        c->bits = 0;
+    }
+
     mp_fdct(samples, coeff);
+    den = qtable == mp_q_luma ? e->divisor[0] : e->divisor[1];
     for (k = 0; k < 64; ++k)
-        qcoeff[k] = mp_quantize_aan(coeff[k], (int)qtable[k],
-                                    mp_fdct_aan_scale[k]);
+        qcoeff[k] = mp_quantize_by(coeff[k], den[k]);
 
     dc = qcoeff[0];
-    diff = dc - *dc_pred;
-    *dc_pred = dc;
-    if (!mp_emit_dc(e, diff)) return 0;
+    if (c) {
+        c->dc = (short)dc;
+    } else {
+        diff = dc - *dc_pred;
+        *dc_pred = dc;
+        if (!mp_emit_dc(e, diff)) return 0;
+    }
 
     run = 0;
     for (k = 1; k < 64; ++k) {
@@ -303,17 +409,24 @@ static int mp_encode_block(MPJpegEncoder *e, const short *samples,
             continue;
         }
         while (run >= 16) {
-            if (!mp_emit_ac_symbol(e, 15, 0)) return 0;
+            if (!mp_put_ac(e, c, (unsigned int)mp_ac_code_for(15, 0), 8))
+                return 0;
             run -= 16;
         }
         size = mp_category(v);
         if (size > 10) size = 10;
-        if (!mp_emit_ac_symbol(e, run, size)) return 0;
-        if (!mp_put_bits(e, mp_amplitude_bits(v, size), size)) return 0;
+        if (!mp_put_ac(e, c, (unsigned int)mp_ac_code_for(run, size), 8) ||
+            !mp_put_ac(e, c, mp_amplitude_bits(v, size) &
+                             ((1U << size) - 1U), size))
+            return 0;
         run = 0;
     }
     if (run) {
-        if (!mp_emit_ac_symbol(e, 0, 0)) return 0;
+        if (!mp_put_ac(e, c, (unsigned int)mp_ac_code_for(0, 0), 8)) return 0;
+    }
+    if (c) {
+        c->used = 1;
+        return mp_encode_cached(e, c, dc_pred);
     }
     return 1;
 }
@@ -361,6 +474,131 @@ static int mp_mcu_is_white(const unsigned char *p, unsigned long stride)
                 if (p[i] != 255) return 0;
         }
     }
+    return 1;
+}
+
+/* TRUE when no pixel of the MCU has a colour: its two chroma blocks are then
+ * exactly zero, and its luma is the grey itself.  A coloured MCU is found
+ * out at its first coloured pixel. */
+static int mp_mcu_is_grey(const unsigned char *p, unsigned long stride)
+{
+    int row, i;
+
+    for (row = 0; row < 16; ++row, p += stride) {
+        const unsigned char *q = p;
+        for (i = 0; i < 16; ++i, q += 3)
+            if (q[0] != q[1] || q[1] != q[2]) return 0;
+    }
+    return 1;
+}
+
+static int mp_encode_white_mcu(MPJpegEncoder *e)
+{
+    int i;
+
+    if (e->dc_y == e->white_dc && !e->dc_cb && !e->dc_cr) {
+        /* After white: six blocks of twelve zero bits.  Whatever bits are
+         * waiting fill the first byte with zeros and leave as many. */
+        if (e->out_used + 9UL >= sizeof(e->outbuf) && !mp_flush_out(e))
+            return 0;
+        e->outbuf[e->out_used++] =
+            (unsigned char)((e->bit_acc << (8 - e->bit_count)) & 255UL);
+        for (i = 0; i < 8; ++i) e->outbuf[e->out_used++] = 0;
+        e->bit_acc = 0;
+        e->blocks_total += 6UL;
+        e->blocks_constant += 6UL;
+        return !e->failed;
+    }
+    for (i = 0; i < 4; ++i)
+        if (!mp_encode_constant_block(e, 127, mp_q_luma, &e->dc_y)) return 0;
+    return mp_encode_constant_block(e, 0, mp_q_chroma, &e->dc_cb) &&
+           mp_encode_constant_block(e, 0, mp_q_chroma, &e->dc_cr);
+}
+
+static int mp_encode_grey_mcu(MPJpegEncoder *e, const unsigned char *src,
+                              unsigned long stride)
+{
+    short block[64];
+    int by, bx, yy, xx;
+
+    for (by = 0; by < 2; ++by) {
+        for (bx = 0; bx < 2; ++bx) {
+            const unsigned char *row = src + (unsigned long)(by * 8) * stride +
+                                       (unsigned long)(bx * 24);
+            short *d = block;
+
+            for (yy = 0; yy < 8; ++yy, row += stride) {
+                const unsigned char *p = row;
+                for (xx = 0; xx < 8; ++xx, p += 3)
+                    *d++ = (short)((int)p[0] - 128);
+            }
+            if (!mp_encode_block(e, block, mp_q_luma, &e->dc_y, 0)) return 0;
+        }
+    }
+    return mp_encode_constant_block(e, 0, mp_q_chroma, &e->dc_cb) &&
+           mp_encode_constant_block(e, 0, mp_q_chroma, &e->dc_cr);
+}
+
+/* One luma block of a black and white page, one bit a pixel. */
+static int mp_encode_bits_block(MPJpegEncoder *e, const unsigned char *key)
+{
+    short block[64];
+    short *d = block;
+    int i, mask;
+
+    for (i = 1; i < 8 && key[i] == key[0]; ++i) ;
+    if (i == 8 && (key[0] == 0 || key[0] == 255))
+        return mp_encode_constant_block(e, key[0] ? 127 : -128, mp_q_luma,
+                                        &e->dc_y);
+    if (e->cache) {
+        struct MPJpegCacheEntry *c = mp_cache_slot(e, key);
+
+        for (i = 0; c->used && i < 8 && c->key[i] == key[i]; ++i) ;
+        if (i == 8) {
+            ++e->blocks_total;
+            return mp_encode_cached(e, c, &e->dc_y);
+        }
+    }
+    for (i = 0; i < 8; ++i)
+        for (mask = 0x80; mask; mask >>= 1)
+            *d++ = (short)((key[i] & mask) ? 127 : -128);
+    return mp_encode_block(e, block, mp_q_luma, &e->dc_y,
+                           e->cache ? key : 0);
+}
+
+/* mp_encode_mcu_row() for rows of bits. */
+static int mp_encode_bits_row(MPJpegEncoder *e)
+{
+    unsigned long mcus = (e->width + 15UL) / 16UL;
+    unsigned long stride = mcus * 2UL;
+    unsigned long mx;
+
+    for (mx = 0; mx < mcus; ++mx) {
+        const unsigned char *p = e->scratch + mx * 2UL;
+        unsigned char key[4][8];
+        int i;
+
+        for (i = 0; i < 16 && (p[0] & p[1]) == 255; ++i) p += stride;
+        if (i == 16) {
+            if (!mp_encode_white_mcu(e)) return 0;
+            continue;
+        }
+        p = e->scratch + mx * 2UL;
+        for (i = 0; i < 8; ++i, p += stride) {
+            key[0][i] = p[0];
+            key[1][i] = p[1];
+        }
+        for (i = 0; i < 8; ++i, p += stride) {
+            key[2][i] = p[0];
+            key[3][i] = p[1];
+        }
+        for (i = 0; i < 4; ++i)
+            if (!mp_encode_bits_block(e, key[i])) return 0;
+        if (!mp_encode_constant_block(e, 0, mp_q_chroma, &e->dc_cb) ||
+            !mp_encode_constant_block(e, 0, mp_q_chroma, &e->dc_cr))
+            return 0;
+    }
+    ++e->mcu_rows_done;
     return 1;
 }
 
@@ -438,12 +676,11 @@ static int mp_encode_mcu_row(MPJpegEncoder *e)
             unsigned long base_x = mx * 16UL;
 
             if (mp_mcu_is_white(e->scratch + base_x * 3UL, stride)) {
-                for (by = 0; by < 4; ++by)
-                    if (!mp_encode_constant_block(e, 127, mp_q_luma,
-                                                  &e->dc_y))
-                        return 0;
-                if (!mp_encode_constant_block(e, 0, mp_q_chroma, &e->dc_cb) ||
-                    !mp_encode_constant_block(e, 0, mp_q_chroma, &e->dc_cr))
+                if (!mp_encode_white_mcu(e)) return 0;
+                continue;
+            }
+            if (mp_mcu_is_grey(e->scratch + base_x * 3UL, stride)) {
+                if (!mp_encode_grey_mcu(e, e->scratch + base_x * 3UL, stride))
                     return 0;
                 continue;
             }
@@ -463,7 +700,7 @@ static int mp_encode_mcu_row(MPJpegEncoder *e)
                             p += 3;
                         }
                     }
-                    if (!mp_encode_block(e, block, mp_q_luma, &e->dc_y))
+                    if (!mp_encode_block(e, block, mp_q_luma, &e->dc_y, 0))
                         return 0;
                 }
             }
@@ -491,9 +728,9 @@ static int mp_encode_mcu_row(MPJpegEncoder *e)
                     cr_block[idx] = mp_cr_from_rgb(r, g, b);
                 }
             }
-            if (!mp_encode_block(e, cb_block, mp_q_chroma, &e->dc_cb))
+            if (!mp_encode_block(e, cb_block, mp_q_chroma, &e->dc_cb, 0))
                 return 0;
-            if (!mp_encode_block(e, cr_block, mp_q_chroma, &e->dc_cr))
+            if (!mp_encode_block(e, cr_block, mp_q_chroma, &e->dc_cr, 0))
                 return 0;
             continue;
         }
@@ -512,7 +749,7 @@ static int mp_encode_mcu_row(MPJpegEncoder *e)
                         block[yy * 8 + xx] = mp_y_from_rgb(r, g, b);
                     }
                 }
-                if (!mp_encode_block(e, block, mp_q_luma, &e->dc_y))
+                if (!mp_encode_block(e, block, mp_q_luma, &e->dc_y, 0))
                     return 0;
             }
         }
@@ -541,8 +778,8 @@ static int mp_encode_mcu_row(MPJpegEncoder *e)
                 cr_block[idx] = mp_cr_from_rgb(r, g, b);
             }
         }
-        if (!mp_encode_block(e, cb_block, mp_q_chroma, &e->dc_cb)) return 0;
-        if (!mp_encode_block(e, cr_block, mp_q_chroma, &e->dc_cr)) return 0;
+        if (!mp_encode_block(e, cb_block, mp_q_chroma, &e->dc_cb, 0)) return 0;
+        if (!mp_encode_block(e, cr_block, mp_q_chroma, &e->dc_cr, 0)) return 0;
     }
     ++e->mcu_rows_done;
     return 1;
@@ -629,13 +866,22 @@ unsigned long mp_jpeg_scratch_size(unsigned long width)
     return width * 3UL * 16UL;
 }
 
+static void mp_whiten(unsigned char *p, unsigned long n)
+{
+    if (MP_WORD_ALIGNED(p))
+        for (; n >= sizeof(mp_word); n -= sizeof(mp_word),
+                                     p += sizeof(mp_word))
+            *(mp_word *)p = ~(mp_word)0;
+    while (n--) *p++ = 255;
+}
+
 int mp_jpeg_begin_dpi(MPJpegEncoder *e, unsigned long width, unsigned long height,
                       unsigned long dpi,
                       unsigned char *scratch, unsigned long scratch_size,
                       MPJpegWriteFn write_fn, void *write_ctx)
 {
     unsigned long need;
-    unsigned long i;
+    int k;
 
     if (!e || !width || !height || width > 65535UL || height > 65535UL ||
         !scratch || !write_fn)
@@ -658,8 +904,17 @@ int mp_jpeg_begin_dpi(MPJpegEncoder *e, unsigned long width, unsigned long heigh
     e->bit_acc = 0;
     e->bit_count = 0;
     e->dc_y = e->dc_cb = e->dc_cr = 0;
+    e->white_rows = 0;
+    e->bits_rows = 0;
+    for (k = 0; k < 64; ++k) {
+        e->divisor[0][k] = (long)mp_q_luma[k] * mp_fdct_aan_scale[k];
+        e->divisor[1][k] = (long)mp_q_chroma[k] * mp_fdct_aan_scale[k];
+    }
+    e->white_dc = mp_quantize_by(127L * 64L, e->divisor[0][0]);
+    e->cache = 0;
+    e->cache_mask = 0;
     e->failed = 0;
-    for (i = 0; i < need; ++i) scratch[i] = 255;
+    mp_whiten(scratch, need);
     return mp_write_headers(e);
 }
 
@@ -671,6 +926,110 @@ int mp_jpeg_begin(MPJpegEncoder *e, unsigned long width, unsigned long height,
                              write_fn, write_ctx);
 }
 
+unsigned long mp_jpeg_cache_size(void)
+{
+    return (unsigned long)MP_JPEG_CACHE_BLOCKS *
+           (unsigned long)sizeof(struct MPJpegCacheEntry);
+}
+
+void mp_jpeg_set_cache(MPJpegEncoder *e, void *memory)
+{
+    struct MPJpegCacheEntry *c = (struct MPJpegCacheEntry *)memory;
+    int i;
+
+    e->cache = memory;
+    e->cache_mask = MP_JPEG_CACHE_BLOCKS - 1;
+    for (i = 0; c && i < MP_JPEG_CACHE_BLOCKS; ++i) c[i].used = 0;
+}
+
+static unsigned long mp_row_bytes(const MPJpegEncoder *e)
+{
+    return e->bits_rows ? (e->width + 15UL) / 16UL * 2UL : e->width * 3UL;
+}
+
+/* The white rows above this one were only counted so far. */
+static void mp_settle_white_rows(MPJpegEncoder *e)
+{
+    if (e->white_rows) mp_whiten(e->scratch, e->white_rows * mp_row_bytes(e));
+    e->white_rows = 0;
+}
+
+static int mp_encode_rows(MPJpegEncoder *e)
+{
+    return e->bits_rows ? mp_encode_bits_row(e) : mp_encode_mcu_row(e);
+}
+
+static int mp_encode_white_row(MPJpegEncoder *e)
+{
+    unsigned long mcus = (e->width + 15UL) / 16UL;
+
+    while (mcus--)
+        if (!mp_encode_white_mcu(e)) return 0;
+    ++e->mcu_rows_done;
+    return 1;
+}
+
+/* One all-white row.  While a row of blocks has nothing else in it, nothing
+ * is stored or looked at: most of a page of text is empty paper. */
+int mp_jpeg_write_white_scanline(MPJpegEncoder *e)
+{
+    unsigned long row;
+
+    if (!e || e->failed || e->rows_in >= e->height) return 0;
+    row = e->rows_in & 15UL;
+    if (e->white_rows == row) ++e->white_rows;
+    else mp_whiten(e->scratch + row * mp_row_bytes(e), mp_row_bytes(e));
+    ++e->rows_in;
+    if ((e->rows_in & 15UL) == 0) {
+        if (e->white_rows == 16UL) {
+            e->white_rows = 0;
+            if (!mp_encode_white_row(e)) return 0;
+        } else {
+            if (!mp_encode_rows(e)) return 0;
+        }
+    }
+    return !e->failed;
+}
+
+int mp_jpeg_write_bits_scanline(MPJpegEncoder *e, const unsigned char *bits)
+{
+    unsigned long row, bytes, whole, i;
+    unsigned char *d;
+
+    if (!e || e->failed || !bits || e->rows_in >= e->height) return 0;
+    row = e->rows_in & 15UL;
+    if (!e->bits_rows) {
+        /* Rows of both kinds cannot share a row of blocks. */
+        if (row != e->white_rows) return 0;
+        e->bits_rows = 1;
+    }
+    mp_settle_white_rows(e);
+    bytes = mp_row_bytes(e);
+    whole = e->width >> 3;
+    d = e->scratch + row * bytes;
+    mp_copy_row(d, bits, whole);
+    if (whole < bytes) {
+        /* The last pixel goes on to the end of its block. */
+        unsigned int left = (unsigned int)(e->width & 7UL);
+        unsigned int fill;
+
+        if (left) {
+            unsigned int last = bits[whole];
+            fill = (last >> (8U - left)) & 1U ? 255U : 0U;
+            d[whole] = (unsigned char)((last & (0xff00U >> left)) |
+                                       (fill & (255U >> left)));
+            i = whole + 1UL;
+        } else {
+            fill = bits[whole - 1UL] & 1U ? 255U : 0U;
+            i = whole;
+        }
+        for (; i < bytes; ++i) d[i] = (unsigned char)fill;
+    }
+    ++e->rows_in;
+    if ((e->rows_in & 15UL) == 0 && !mp_encode_bits_row(e)) return 0;
+    return !e->failed;
+}
+
 int mp_jpeg_write_scanline(MPJpegEncoder *e, const unsigned char *rgb)
 {
     unsigned long row;
@@ -679,6 +1038,11 @@ int mp_jpeg_write_scanline(MPJpegEncoder *e, const unsigned char *rgb)
     if (!e || e->failed || !rgb || e->rows_in >= e->height) return 0;
     row = e->rows_in & 15UL;
     bytes = e->width * 3UL;
+    if (e->bits_rows) {
+        if (row != e->white_rows) return 0;
+        e->bits_rows = 0;
+    }
+    mp_settle_white_rows(e);
     mp_copy_row(e->scratch + row * bytes, rgb, bytes);
     ++e->rows_in;
     if ((e->rows_in & 15UL) == 0) {
@@ -695,16 +1059,19 @@ int mp_jpeg_finish(MPJpegEncoder *e)
 
     if (!e || e->failed) return 0;
     if (e->rows_in != e->height) return 0;
-    bytes = e->width * 3UL;
+    bytes = mp_row_bytes(e);
     row = e->rows_in & 15UL;
-    if (row != 0) {
+    if (row != 0 && e->white_rows == row) {
+        e->white_rows = 0;
+        if (!mp_encode_white_row(e)) return 0;
+    } else if (row != 0) {
         unsigned long srcrow = row ? (row - 1UL) : 0UL;
         while (row < 16UL) {
             for (i = 0; i < bytes; ++i)
                 e->scratch[row * bytes + i] = e->scratch[srcrow * bytes + i];
             ++row;
         }
-        if (!mp_encode_mcu_row(e)) return 0;
+        if (!mp_encode_rows(e)) return 0;
     }
     if (!mp_flush_bits(e)) return 0;
     if (!mp_flush_out(e)) return 0;

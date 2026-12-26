@@ -56,7 +56,7 @@
  * MP_DRIVER_REV (the version half) only bumps for something that
  * warrants a new version number outright, not on every rebuild. */
 #define MP_DRIVER_REV 41
-#define MP_DRIVER_SUBREV 20
+#define MP_DRIVER_SUBREV 21
 
 struct ExecBase *SysBase = NULL;
 struct DosLibrary *DOSBase = NULL;
@@ -612,6 +612,12 @@ static void mp_log_3(const char *event, LONG a, LONG b, LONG c)
     mp_log_append(" ");
     mp_log_append_long(c);
     mp_spool_log(g_log_line);
+}
+
+/* The same for command_table.c, whose text pages have no logger of their own. */
+VOID MintPRINTLogNumbers(const char *event, LONG a, LONG b, LONG c)
+{
+    mp_log_3(event, a, b, c);
 }
 
 /* Same "error/http/status" triple every IPP submission already logs via

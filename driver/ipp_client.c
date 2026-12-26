@@ -26,6 +26,10 @@ typedef long ssize_t;
  * never get control back. */
 #define MP_IPP_CONNECT_TIMEOUT_SECS 8
 #define MP_IPP_RECV_TIMEOUT_SECS 20
+/* The limit above starts again with every byte that arrives.  A printer
+ * whose answer only trickles in held the printing program for good, so the
+ * complete answer has a limit of its own. */
+#define MP_IPP_ANSWER_TIMEOUT_SECS 120
 #define MP_IPP_CONTROL_SEND_TIMEOUT_SECS 20
 /* A small-buffer printer may stop draining TCP while it processes or prints
  * data already received. Keep the short control timeout above for headers,
@@ -123,6 +127,24 @@ static LONG mp_recv_with_timeout(int sockfd, char *buf, ULONG cap,
     if (ready == 0) return -2;
     if (ready < 0) return -1;
     return recv(sockfd, buf, (LONG)cap, 0);
+}
+
+static ULONG mp_seconds(void)
+{
+    struct DateStamp now;
+
+    DateStamp(&now);
+    return ((ULONG)now.ds_Days * 1440UL + (ULONG)now.ds_Minute) * 60UL +
+           (ULONG)now.ds_Tick / TICKS_PER_SECOND;
+}
+
+/* mp_recv_with_timeout() for an answer that has been awaited since started
+ * (mp_seconds()); -2 as well when the complete answer is overdue.  A clock
+ * set back meanwhile counts as overdue rather than never. */
+static LONG mp_recv_answer(int sockfd, char *buf, ULONG cap, ULONG started)
+{
+    if (mp_seconds() - started >= MP_IPP_ANSWER_TIMEOUT_SECS) return -2;
+    return mp_recv_with_timeout(sockfd, buf, cap, MP_IPP_RECV_TIMEOUT_SECS);
 }
 
 extern struct ExecBase *SysBase;
@@ -456,6 +478,7 @@ LONG mp_ipp_query_imageable_margins(const struct MPConfig *cfg,
     ULONG up = 0;
     ULONG hp = 0;
     ULONG response_used = 0;
+    ULONG answer_started;
     int body_pos = -1;
     int body_len = 0;
     LONG rc = -1;
@@ -560,6 +583,7 @@ LONG mp_ipp_query_imageable_margins(const struct MPConfig *cfg,
         rc = -9; goto done;
     }
 
+    answer_started = mp_seconds();
     for (;;) {
         int parsed;
         int status = 0;
@@ -574,9 +598,9 @@ LONG mp_ipp_query_imageable_margins(const struct MPConfig *cfg,
         if (parsed < 0 || response_used >= sizeof(g_margin_response)) {
             rc = -10; goto done;
         }
-        got = mp_recv_with_timeout(sock, g_margin_response + response_used,
-                                   sizeof(g_margin_response) - response_used,
-                                   MP_IPP_RECV_TIMEOUT_SECS);
+        got = mp_recv_answer(sock, g_margin_response + response_used,
+                             sizeof(g_margin_response) - response_used,
+                             answer_started);
         if (got <= 0) { rc = -10; goto done; }
         response_used += (ULONG)got;
     }
@@ -785,6 +809,7 @@ LONG mp_ipp_print_document(const struct MPConfig *cfg, CONST_STRPTR filename,
     static UBYTE filebuf[8192];
     static char response[8192];
     ULONG response_used = 0;
+    ULONG answer_started;
     int body_pos = -1;
     int body_len = 0;
     LONG rc = -1;
@@ -938,6 +963,7 @@ LONG mp_ipp_print_document(const struct MPConfig *cfg, CONST_STRPTR filename,
         }
     }
 
+    answer_started = mp_seconds();
     for (;;) {
         int parsed;
         int status = 0;
@@ -953,11 +979,11 @@ LONG mp_ipp_print_document(const struct MPConfig *cfg, CONST_STRPTR filename,
             rc = -14;
             goto done;
         }
-        got = mp_recv_with_timeout(sock, response + response_used,
-                                   sizeof(response) - response_used,
-                                   MP_IPP_RECV_TIMEOUT_SECS);
+        got = mp_recv_answer(sock, response + response_used,
+                             sizeof(response) - response_used,
+                             answer_started);
         /* -17, not -14: distinguishes "printer never sent anything within
-         * MP_IPP_RECV_TIMEOUT_SECS" (e.g. issue #66 - a printer that
+         * MP_IPP_RECV_TIMEOUT_SECS, or no complete answer in time" (e.g. issue #66 - a printer that
          * accepts the job, then silently hangs) from the other -14 causes
          * (malformed/oversized response, connection reset) so
          * driver_core.c's log can name it specifically. */

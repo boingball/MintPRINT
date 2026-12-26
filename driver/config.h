@@ -75,5 +75,6 @@ LONG mp_config_load(struct MPConfig *cfg);
  * tiny-tail lookahead. Keep cross-page FinalWriter canvas knowledge. */
 void MintPRINTCompatEndPage(void);
 VOID MintPRINTGraphicsFormFeed(void);
+VOID MintPRINTLogNumbers(const char *event, LONG a, LONG b, LONG c);
 
 #endif

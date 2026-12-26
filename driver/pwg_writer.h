@@ -27,6 +27,7 @@ typedef struct MPPwgEncoder {
     unsigned long height;
     unsigned long bytes_per_line;
     unsigned long rows_written;
+    unsigned long last_length;  /* of the encoded row still in scratch */
     unsigned long page_pts_x;
     unsigned long page_pts_y;
     unsigned long dpi;
@@ -102,6 +103,11 @@ int mp_pwg_write_scanline(MPPwgEncoder *enc, const unsigned char *rgb);
 int mp_pwg_encode_scanline(MPPwgEncoder *enc, const unsigned char *rgb,
                            const unsigned char **encoded,
                            unsigned long *encoded_length);
+/* The row encoded last once more: much cheaper than looking at its pixels
+ * again when the caller knows it is the same.  Fails before the first row. */
+int mp_pwg_encode_same_scanline(MPPwgEncoder *enc,
+                                const unsigned char **encoded,
+                                unsigned long *encoded_length);
 int mp_pwg_write_encoded_scanline(MPPwgEncoder *enc,
                                   const unsigned char *encoded,
                                   unsigned long encoded_length);
