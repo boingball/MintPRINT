@@ -272,6 +272,17 @@ int main(void)
     ConvFunc(NULL, 'B', 0);
     assert(g_text_seen && captured_size == 4);
     assert(memcmp(captured, "A\n\fB", 4) == 0 && finalized == 0);
+    /* Every letter is taken here, 0xff too: none may reach the parallel port. */
+    {
+        int c;
+        reset_test();
+        captured_size = 0;
+        for (c = 0xa0; c <= 0xff; ++c) assert(ConvFunc(NULL, (UBYTE)c, 0) == 0);
+        assert(captured_size == 96 && 
+               (UBYTE)captured[95] == 0xff && (UBYTE)captured[0] == 0xa0);
+        assert(ConvFunc(NULL, 0x1b, 0) == -1 && ConvFunc(NULL, 0x9b, 0) == -1);
+        reset_test();
+    }
     /* Styles are kept with the text, each change once. */
     captured_size = 0;
     command(aSGR1);
@@ -301,7 +312,6 @@ int main(void)
     assert(g_page_pending && finalized == 0);
     assert(ConvFunc(NULL, 0x1b, 0) == -1);
     assert(ConvFunc(NULL, 0x9b, 0) == -1);
-    assert(ConvFunc(NULL, 0xff, 0) == -1);
 
     /* Text OOM cannot block a graphics FF. Failure remains sticky across
      * redundant commands, and invalidates a duplex stream. */

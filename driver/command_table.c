@@ -198,15 +198,17 @@ static BOOL mp_text_append(UBYTE c)
  * serial.device (especially important for the pre-V44/OS3.1 driver, which
  * cannot declare PRTA_NoIO).
  *
- * ESC/CSI/0xff are left to printer.device's command parser so standard Amiga
- * printer control sequences can still reach TextDoSpecial().
+ * ESC and CSI are left to printer.device's command parser so standard Amiga
+ * printer control sequences can still reach TextDoSpecial().  0xff is a letter,
+ * y with two dots: left to printer.device it went to the parallel port, which
+ * stopped AmigaOS 3.1 with "Printer Trouble".
  */
 LONG PRT_STDARGS ConvFunc(UBYTE *buf, UBYTE c, LONG crlf_flag)
 {
     (void)buf;
     (void)crlf_flag;
 
-    if (c == 0x1b || c == 0x9b || c == 0xff)
+    if (c == 0x1b || c == 0x9b)
         return -1;
 
     /* A processed FF is also a graphics-page boundary. Do this before the

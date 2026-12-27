@@ -40,10 +40,13 @@ MintPRINT 1.4.2 makes printed text look like it came from a modern printer.
 - **No more unwanted empty lines and pages.** A line that exactly filled the
   paper's width left an empty one below it, and a form feed right after a full
   page printed an empty page.
-- **Driver revision 41.22.**
+- **The letter ÿ is printed.** It was missing on AmigaOS 3.2, and on 3.1 it
+  stopped the whole page with "Printer Trouble".
+- **Driver revision 41.23.**
 
-Tested with a virtual printer from emulated Amigas with AmigaOS 3.1 and 3.2,
-and not yet on paper.
+Tested with a virtual printer from emulated Amigas with AmigaOS 3.1 and 3.2.
+A Brother MFC-J6930DW also accepted and printed four pages from them: text as
+PWG Raster, JPEG and Apple Raster, and a colour picture as JPEG.
 
 ## 1.4.1
 
