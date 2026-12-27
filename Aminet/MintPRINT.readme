@@ -191,7 +191,7 @@ driver problems without requiring any Amiga-specific diagnostic tools.
 
 The tested-printer list and full report template are maintained at:
 
-  https://github.com/boingball/MintPRINT/blob/main/docs/PRINTER_COMPATIBILITY.md
+https://github.com/boingball/MintPRINT/blob/main/docs/PRINTER_COMPATIBILITY.md
 
 Please include the AmigaOS version, TCP/IP stack, document engine, DPI,
 media/tray, scaling, quality and colour mode so a successful configuration
@@ -240,7 +240,9 @@ What's new in 1.4.2
     instead of 20 (measured in emulation).
   - No more empty line after a line that just fits, or empty page after a
     full one.
-  - Driver revision 41.22.
+  - The letter y with two dots is printed. On AmigaOS 3.1 it used to stop the
+    page with "Printer Trouble".
+  - Driver revision 41.23.
 
 What's new in 1.4.1
 -------------------

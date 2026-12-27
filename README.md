@@ -39,7 +39,9 @@ MintPrint Settings for setup, discovery and test printing.
   of 20 (measured in emulation).
 - **No more empty line** after a line that just fits, or empty page after a
   full one.
-- **Driver revision 41.22.**
+- **The letter ÿ is printed.** On AmigaOS 3.1 it used to stop the page with
+  "Printer Trouble".
+- **Driver revision 41.23.**
 
 ## What's new in 1.4.1
 
