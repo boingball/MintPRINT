@@ -5,7 +5,7 @@ version, TCP/IP stack, document engine and the settings needed to reproduce a
 working print. It deliberately distinguishes physical output from an IPP job
 that merely reports success.
 
-Last reviewed: **31 August 2026**
+Last reviewed: **28 December 2026**
 
 ## Status key
 
@@ -27,6 +27,7 @@ accepts a job and silently discards it.
 | **Brother MFC-J6930DW** | ✅ Working | 3.2.3 | Roadshow | PWG Raster and URF, one-sided and duplex; PWG page boundaries/margins and URF two-sided long-edge duplex confirmed (driver rev 40) | Port `631`; path `/ipp/print`; `300 dpi`; A4; tray `auto`; scaling `auto`; quality `draft`; colour |
 | **Brother HL-L2350DW** on A500 PiStorm, Wi-Fi | ✅ Working | 3.2.3 | Roadshow | Original Aminet release reported as working perfectly; exact engine was not recorded | No printer-specific override reported |
 | **Brother HL-L2350DW** on A4000, CSMkII 060/50 and Ariadne-II, wired | ✅ Working | 3.2.3 | Roadshow | Multi-page printing fully fixed - confirmed in issue #8 after a beta build, and fully in released 1.1.0 | 1.1.0; scaling `auto` |
+| **Brother MFC-L8390CDW** on THEA1200 (Amiberry), Workbench AGA and RTG | ✅ Working | 3.2.3 | None in Workbench: Amiberry's `bsdsocket_emu` | Text, black-and-white, greyscale and full-colour pages physically confirmed on 28 December 2026 with MintPRINT 1.4.2 (V44 driver 41.23); Query Printer also reads the toner levels. Reported by the [Love Shack Network](https://github.com/c2s6gdbty2-lang/love-shack-network/blob/main/amiga/thea1200/airprint.md) project; the document engine was not reported | Path `/ipp/print`; A4; `600 dpi` colour test page |
 | **Canon TS8360** (IPP identifies it as **TS8300 series**) | ✅ Working | 3.2.3 | Not reported | PWG Raster text and colour pictures physically confirmed; JPEG pictures also work | Port `631`; path `/ipp/print`; PWG Raster; **`300* dpi` compatibility mode**; A4; source `auto`; scaling as required. Printer advertises only 600 DPI but accepts 300 DPI |
 | **HP OfficeJet 8014e** on A4000, 68060, Wi-Fi | ✅ Working | 3.2.3 | Not reported | Detection/Query and Test Print fully fixed - confirmed in issue #30 after a beta build, and fully in released 1.1.0 | Port `631`; path `/ipp/print`; advertises both JPEG and PWG Raster - a fresh add now defaults to PWG Raster |
 | **HP Color LaserJet M255/M256** | 🧪 Testing | Not reported | Not reported | Apple Raster reached the printer but driver 41.12 was rejected with `PARSER / Not Implemented`; driver 41.14 corrects the non-CUPS header mode and quality values ([issue #81](https://github.com/boingball/MintPRINT/issues/81)) | Port `631`; path `/ipp/print`; URF; reported `600 dpi`; optional experimental `300* dpi`; one-sided; normal quality; colour; physical retest pending |
@@ -194,6 +195,23 @@ Two systems were reported against the same printer in
 The Roadshow result confirms the TCP stack is viable, and the A4000
 rendering/page-handling problem is now resolved as of 1.1.0.
 
+### Brother MFC-L8390CDW
+
+Tested by the [Love Shack Network](https://github.com/c2s6gdbty2-lang/love-shack-network/blob/main/amiga/thea1200/airprint.md) project on a real THEA1200, which runs AmigaOS inside
+Amiberry. Their report covers Workbench 3.2.3 on both AGA and RTG screens:
+
+- text, black-and-white, greyscale and full-colour pages all print, including
+  the MintPrint Settings colour test page at 600 dpi on A4;
+- **Query Printer** reads the printer's capabilities and toner levels;
+- a document printed from Excellence!, started from a network drive;
+- no TCP/IP stack runs inside Workbench (see
+  [Amiberry and THEA1200](#amiberry-and-thea1200)).
+
+They moved to MintPRINT's V44 driver for this system because their pre-V44
+driver printed text on AmigaOS 3.2.3 but stopped with "Error 988" on graphics.
+The printer advertises PWG Raster, JPEG and URF; which engine was used was not
+reported.
+
 ### Canon TS8360 / TS8300 series
 
 Evidence and ongoing work are recorded in
@@ -340,13 +358,28 @@ this printer's own URF printing is confirmed, one-sided first.
 | AmigaOS 3.2.3 + Roadshow, A4000/Ariadne-II wired | ✅ Confirmed end-to-end, including multi-page output, with Brother HL-L2350DW as of 1.1.0 |
 | AmigaOS 3.9 BB2, TCP stack not reported | 🟡 IPP transport reaches Samsung C480W; no released MintPRINT engine currently prints on it |
 | AmigaOS 3.1 classic driver | ✅ Physical Test Print confirmed (Brother MFC-J6930DW, `Drivers/MintPRINT-OS31` build, driver rev 41.1); engine and TCP/IP stack not yet recorded here - see docs/OS31_SUPPORT.md |
+| AmigaOS 3.2.3 on THEA1200, Amiberry `bsdsocket_emu`, AGA and RTG | ✅ Confirmed end-to-end with Brother MFC-L8390CDW and MintPRINT 1.4.2; no TCP/IP stack in Workbench |
 | AmiTCP | 🧪 Expected through compatible `bsdsocket.library`; no named hardware report yet |
 | Miami | 🧪 Expected through compatible `bsdsocket.library`; no named hardware report yet |
 
 MintPRINT requires a working `bsdsocket.library`-compatible TCP/IP stack.
 MintPrint Settings checks for `bsdsocket.library` V4 and a usable socket before
-opening. Roadshow, AmiTCP and Miami are supported targets, but only Roadshow has
-a named community hardware result so far.
+opening. Roadshow, AmiTCP and Miami are supported targets. Roadshow and
+Amiberry's own `bsdsocket.library` have named community results so far.
+
+### Amiberry and THEA1200
+
+Amiberry can provide `bsdsocket.library` itself, using the network connection
+of the computer it runs on. MintPRINT then needs no Roadshow, AmiTCP or Miami
+inside Workbench. Turn it on in the Amiberry configuration:
+
+```text
+bsdsocket_emu=true
+```
+
+Then set MintPRINT up as usual: run MintPrint Settings, install the driver it
+offers, enter the printer's IPv4 address, query and save. Select MintPRINT in
+`Prefs/Printer`, save, and reboot.
 
 ### AmigaOS 3.2.3 Printer Preferences
 
@@ -433,6 +466,7 @@ graphics dumps to assemble one physical page.
 | **GfxDump** | ✅ Working | AmigaOS 3.2.3, same revision-15 test environment | The OS tool sends its graphics dump directly through `printer.device` to MintPRINT and prints successfully | Select MintPRINT in OS Printer Preferences; no application-specific setup |
 | **Directory Opus 4.16** | ❌ Not supported yet | AmigaOS 3.2.3, same revision-15 test environment | The Print button opens and closes MintPRINT but produces no raster page and no IPP job | Requires a future Amiga text-line renderer fed by `ped_ConvFunc()` characters from the `CMD_WRITE` path |
 | **AmigaWriter** | ✅ Working | AmigaOS 3.2.3, Roadshow, Brother HL-L2350DW, 1.1.0 | Multi-page documents print correctly with the page-boundary fix confirmed via a beta build in issue #8 and shipped fully in 1.1.0 | Tested with the defaults after adding the printer (`Scaling=auto`) |
+| **Excellence!** | ✅ Working | AmigaOS 3.2.3 on THEA1200 (Amiberry), Brother MFC-L8390CDW, 1.4.2 | Prints successfully, with the program started from a network drive. Reported by the Love Shack Network project | Version and Print Setup not reported |
 | **MintPrint Settings Test Print** | 🟡 Partial | Brother HL-L2350DW report | The centre of the test image remains enlarged and cropped with `Scaling=auto` | No working override confirmed yet |
 
 ### Why old Amiga applications send such different printer streams

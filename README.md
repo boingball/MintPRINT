@@ -92,6 +92,12 @@ MintPrint Settings for setup, discovery and test printing.
 
 - Motorola 68000 or later, AmigaOS 2.04+, and a TCP/IP stack providing
   `bsdsocket.library`.
+- **THEA1200 and Amiberry** need no TCP/IP stack in Workbench: set
+  `bsdsocket_emu=true` in the Amiberry configuration. Text and colour printing
+  is confirmed on a real THEA1200 with AmigaOS 3.2.3, AGA and RTG, by the
+  [Love Shack Network](https://github.com/c2s6gdbty2-lang/love-shack-network)
+  project. See
+  [Amiberry and THEA1200](docs/PRINTER_COMPATIBILITY.md#amiberry-and-thea1200).
 - A network printer supporting IPP and one of the document formats below.
 - With RAM/T: spooling, allow roughly **2 MB of free RAM** for a full-page
   print. HDD spooling can make a **1 MB system** practical, provided enough
