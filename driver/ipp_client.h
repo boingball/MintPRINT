@@ -12,7 +12,15 @@ struct MPIPPResult {
     ULONG document_bytes_sent;
 };
 
-/* Opens bsdsocket.library V4 and creates a harmless unconnected socket.
+/* The oldest bsdsocket.library MintPRINT accepts. AmiTCP/IP 3.0 reports
+ * version 3 (3.28 in 3.0b2). Every socket call MintPRINT makes (socket,
+ * connect, send, sendto, recv, recvfrom, setsockopt, getsockopt, IoctlSocket,
+ * CloseSocket, WaitSelect, Errno, inet_addr) is in that version, at the same
+ * library offset and with the same arguments as in version 4. Before using
+ * any other call, check that version 3 has it, or test lib_Version first. */
+#define MP_BSDSOCKET_VERSION 3
+
+/* Opens bsdsocket.library and creates a harmless unconnected socket.
  * The dedicated spool Process calls this during driver startup so socket
  * functions never run from an arbitrary printer.device caller Task. */
 BOOL mp_ipp_socket_available(void);

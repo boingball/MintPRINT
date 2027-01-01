@@ -56,7 +56,7 @@
  * MP_DRIVER_REV (the version half) only bumps for something that
  * warrants a new version number outright, not on every rebuild. */
 #define MP_DRIVER_REV 41
-#define MP_DRIVER_SUBREV 22
+#define MP_DRIVER_SUBREV 24
 
 struct ExecBase *SysBase = NULL;
 struct DosLibrary *DOSBase = NULL;
@@ -2110,6 +2110,31 @@ static void mp_log_row(struct PrtInfo *pi, ULONG row)
     mp_spool_log(g_log_line);
 }
 
+/* Opens dos.library and starts the spool Process, or leaves neither open.
+ *
+ * mp_spool_ensure_running() performs the functional socket probe inside its
+ * dedicated Process. That matters because printer.device callbacks can
+ * originate from a bare Task, where calling bsdsocket directly is not a safe
+ * assumption.
+ *
+ * printer.device V37-V40 ignore a failed Init(): they go on to call
+ * Render(5) and DriverOpen(), and only DriverOpen()'s result can refuse the
+ * job. They also keep the driver loaded and never call Init() again. So
+ * DriverOpen() calls this as well. Without that check it ran on with a NULL
+ * DOSBase and crashed the machine whenever no TCP/IP stack was running. */
+static BOOL mp_driver_start(void)
+{
+    if (!DOSBase) {
+        DOSBase = (struct DosLibrary *)OpenLibrary((CONST_STRPTR)"dos.library", 37);
+        if (!DOSBase) return FALSE;
+    }
+    if (mp_spool_ensure_running()) return TRUE;
+
+    CloseLibrary((struct Library *)DOSBase);
+    DOSBase = NULL;
+    return FALSE;
+}
+
 LONG PRT_STDARGS Init(struct PrinterData *pd)
 {
     /* SysBase has to be valid before calling any exec.library function. */
@@ -2117,21 +2142,8 @@ LONG PRT_STDARGS Init(struct PrinterData *pd)
     PD = pd;
     PED = &PEDData;
 
-    DOSBase = (struct DosLibrary *)OpenLibrary((CONST_STRPTR)"dos.library", 37);
-    if (!DOSBase) {
-        return -1;
-    }
-
     mp_config_defaults(&g_config);
-    /* mp_spool_ensure_running() performs the functional socket probe inside
-     * its dedicated Process. That matters because printer.device callbacks
-     * can originate from a bare Task, where calling bsdsocket directly is
-     * not a safe assumption. Fail before any raster rows are accepted. */
-    if (!mp_spool_ensure_running()) {
-        CloseLibrary((struct Library *)DOSBase);
-        DOSBase = NULL;
-        return -1;
-    }
+    if (!mp_driver_start()) return -1;
     g_config_source = mp_spool_config_load(&g_config);
     mp_build_spool_paths();
     mp_log_text("Init");
@@ -2148,6 +2160,16 @@ LONG PRT_STDARGS Init(struct PrinterData *pd)
 
 VOID PRT_STDARGS Expunge(void)
 {
+    /* printer.device also calls this after a failed Init(), which has already
+     * closed dos.library (no TCP/IP stack, for example). Nothing was started
+     * then, and the log call below would try to start the spool Process
+     * through a NULL DOSBase. */
+    if (!DOSBase) {
+        PD = NULL;
+        PED = NULL;
+        return;
+    }
+
     mp_log_text("Expunge");
     mp_job_cleanup();
     mp_spool_shutdown();
@@ -2164,6 +2186,8 @@ VOID PRT_STDARGS Expunge(void)
 int PRT_STDARGS DriverOpen(struct IORequest *ior)
 {
     (void)ior;
+    /* Refuse the job before any raster rows are accepted. */
+    if (!mp_driver_start()) return -1;
     g_tiny_page_streak = 0;
     g_runaway_tripped = FALSE;
     g_page_pending = FALSE;

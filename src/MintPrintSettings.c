@@ -208,7 +208,7 @@ static BOOL mp_copy_file(CONST_STRPTR src, CONST_STRPTR dst);
 
 // Define the USED macro for GCC
 #define USED __attribute__((used))
-#define MINTPRINT_SETTINGS_VERSION "1.4.2"
+#define MINTPRINT_SETTINGS_VERSION "1.4.3"
 #define MINTPRINT_DRIVER_DEST ((CONST_STRPTR)"DEVS:Printers/MintPRINT")
 
 /* MintPrint Settings now ships as a single drawer containing both bundled
@@ -11338,7 +11338,7 @@ static BOOL mp_open_tcp_stack(void) {
     /* Match the minimum version used by the printer driver. Opening the
      * library alone is not quite enough: a stale/incomplete installation can
      * expose bsdsocket.library while still being unable to create sockets. */
-    SocketBase = OpenLibrary("bsdsocket.library", 4);
+    SocketBase = OpenLibrary("bsdsocket.library", MP_BSDSOCKET_VERSION);
     if (!SocketBase) return FALSE;
 
     probe_socket = socket(AF_INET, SOCK_STREAM, 0);
@@ -11362,7 +11362,7 @@ static BOOL mp_continue_without_tcp(void) {
     es.es_TextFormat = (UBYTE *)
         "No running TCP/IP stack was found.\n\n"
         "Printing to a network printer needs one: Roadshow, AmiTCP,\n"
-        "Miami or another stack with bsdsocket.library V4.\n\n"
+        "Miami or another stack with bsdsocket.library V3 or newer.\n\n"
         "Print to PDF works without a network.";
     es.es_GadgetFormat = (UBYTE *)"Continue|Exit";
     return EasyRequest(NULL, &es, NULL) ? TRUE : FALSE;

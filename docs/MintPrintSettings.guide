@@ -1,5 +1,5 @@
 @database MintPrintSettings.guide
-@$VER: MintPrintSettings.guide 1.4.2 (26.12.2026)
+@$VER: MintPrintSettings.guide 1.4.3 (01.01.2027)
 @author "MintPRINT project (boingball)"
 @(c) "Copyright (c) 2026 Darren Banfi (boingball). MIT License."
 @width 74
@@ -384,8 +384,8 @@ need to select MintPRINT in Printer Preferences afterwards, same as
 above.
 
 On AmigaOS 2.04 through 3.1, both the classic driver and MintPrint Settings
-itself require a bsdsocket.library V4-compatible TCP/IP stack
-(Roadshow, AmiTCP, Miami or similar) - Settings checks for a usable
+itself require a TCP/IP stack with bsdsocket.library V3 or newer
+(AmiTCP 3.0 or later, Roadshow, Miami or similar) - Settings checks for a usable
 socket before opening its window, and refuses to start without one.
 
 @{" Back to Contents " LINK "Main"}

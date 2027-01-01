@@ -161,7 +161,8 @@ BOOL mp_ipp_socket_available(void)
 {
     LONG probe_socket;
 
-    SocketBase = OpenLibrary((CONST_STRPTR)"bsdsocket.library", 4);
+    SocketBase = OpenLibrary((CONST_STRPTR)"bsdsocket.library",
+                               MP_BSDSOCKET_VERSION);
     if (!SocketBase) return FALSE;
 
     probe_socket = socket(AF_INET, SOCK_STREAM, 0);
@@ -562,7 +563,8 @@ LONG mp_ipp_query_imageable_margins(const struct MPConfig *cfg,
         rc = -4; goto done;
     }
 
-    SocketBase = OpenLibrary((CONST_STRPTR)"bsdsocket.library", 4);
+    SocketBase = OpenLibrary((CONST_STRPTR)"bsdsocket.library",
+                               MP_BSDSOCKET_VERSION);
     if (!SocketBase) { rc = -5; goto done; }
 
     sock = socket(AF_INET, SOCK_STREAM, 0);
@@ -915,7 +917,8 @@ LONG mp_ipp_print_document(const struct MPConfig *cfg, CONST_STRPTR filename,
         rc = -6; goto done;
     }
 
-    SocketBase = OpenLibrary((CONST_STRPTR)"bsdsocket.library", 4);
+    SocketBase = OpenLibrary((CONST_STRPTR)"bsdsocket.library",
+                               MP_BSDSOCKET_VERSION);
     if (!SocketBase) { rc = -7; goto done; }
 
     sock = socket(AF_INET, SOCK_STREAM, 0);
