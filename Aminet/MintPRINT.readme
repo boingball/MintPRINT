@@ -2,7 +2,7 @@ Short:        IPP/AirPrint driver and setup tool
 Author:       Darren Banfi (boingball)
 Uploader:     boingball@gmail.com
 Type:         driver/print
-Version:      1.4.2
+Version:      1.4.3
 Requires:     68000+; AmigaOS 2.04+; TCP/IP stack providing bsdsocket.library
 Architecture: m68k-amigaos >= 2.04
 
@@ -85,7 +85,8 @@ Requirements
 
   - Motorola 68000 or later
   - AmigaOS 2.04 or later (AmigaOS 2.0/2.1-era systems use the classic build)
-  - A running TCP/IP stack providing bsdsocket.library. This is required
+  - A running TCP/IP stack providing bsdsocket.library V3 or newer (AmiTCP
+    3.0 or later, Roadshow, Miami). This is required
     for every printing path because MintPRINT talks directly to the
     printer over IP.
   - A network printer supporting IPP and at least one document format
@@ -229,6 +230,16 @@ compatibility.
 
 The letters of printed text are DejaVu Sans Mono, (c) Bitstream, Inc.; DejaVu
 changes are in the public domain. Their licence is in FONT-LICENSE.txt.
+
+What's new in 1.4.3
+-------------------
+
+  - Works with older TCP/IP stacks: bsdsocket.library V3, as in AmiTCP 3.0,
+    is enough. Version 4 was asked for but never needed.
+  - Printing without a running TCP/IP stack no longer crashes AmigaOS 3.1.
+    The program is told the printer is not available, and printing works as
+    soon as the stack runs, without a reboot.
+  - Driver revision 41.24.
 
 What's new in 1.4.2
 -------------------

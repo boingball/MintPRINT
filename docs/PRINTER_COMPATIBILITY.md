@@ -359,11 +359,12 @@ this printer's own URF printing is confirmed, one-sided first.
 | AmigaOS 3.9 BB2, TCP stack not reported | 🟡 IPP transport reaches Samsung C480W; no released MintPRINT engine currently prints on it |
 | AmigaOS 3.1 classic driver | ✅ Physical Test Print confirmed (Brother MFC-J6930DW, `Drivers/MintPRINT-OS31` build, driver rev 41.1); engine and TCP/IP stack not yet recorded here - see docs/OS31_SUPPORT.md |
 | AmigaOS 3.2.3 on THEA1200, Amiberry `bsdsocket_emu`, AGA and RTG | ✅ Confirmed end-to-end with Brother MFC-L8390CDW and MintPRINT 1.4.2; no TCP/IP stack in Workbench |
-| AmiTCP | 🧪 Expected through compatible `bsdsocket.library`; no named hardware report yet |
+| AmiTCP/IP 3.0b2 (`bsdsocket.library` 3.28), AmigaOS 2.04 and 3.1 | 🧪 Works in emulation with a virtual printer from MintPRINT 1.4.3; no hardware report yet |
+| AmiTCP 4 | 🧪 Expected through compatible `bsdsocket.library`; no named hardware report yet |
 | Miami | 🧪 Expected through compatible `bsdsocket.library`; no named hardware report yet |
 
 MintPRINT requires a working `bsdsocket.library`-compatible TCP/IP stack.
-MintPrint Settings checks for `bsdsocket.library` V4 and a usable socket before
+MintPrint Settings checks for `bsdsocket.library` V3 or newer and a usable socket before
 opening. Roadshow, AmiTCP and Miami are supported targets. Roadshow and
 Amiberry's own `bsdsocket.library` have named community results so far.
 

@@ -338,6 +338,11 @@ static LONG mp_spool_entry(void)
         g_spool_ready_msg.mn_Node.ln_Type = NT_MESSAGE;
         g_spool_ready_msg.mn_Length = sizeof(g_spool_ready_msg);
         g_spool_ready_msg.mn_ReplyPort = NULL;
+        /* Without a port Init() fails and printer.device unloads this
+         * segment. A caller above this Process's priority (PRT: runs at 5)
+         * would do so before the return below, so stay in Forbid() until the
+         * Process has ended; RemTask() ends the Forbid() state with it. */
+        if (!port) Forbid();
         PutMsg(startup_reply_to, &g_spool_ready_msg);
     }
 
@@ -534,13 +539,15 @@ static LONG mp_spool_entry(void)
     DeleteMsgPort(port);
 
     /*
-     * The worker is created above the normal caller's priority.  Once this
-     * reply wakes CloseDevice()/Expunge, the worker therefore keeps the CPU
-     * long enough to complete the tiny return epilogue and leave the driver
-     * segment before the caller can unload it.
+     * Once this reply wakes CloseDevice()/Expunge, the caller may unload the
+     * driver segment.  A caller above this Process's priority (PRT: runs at
+     * 5) would do so at once, so stay in Forbid() for the return epilogue;
+     * RemTask() ends the Forbid() state when the Process has ended.
      */
-    if (quit_msg)
+    if (quit_msg) {
+        Forbid();
         ReplyMsg((struct Message *)quit_msg);
+    }
 
     return 0;
 }

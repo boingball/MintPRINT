@@ -74,7 +74,9 @@ needs.
 The machine therefore needs a working `bsdsocket.library`-compatible TCP/IP
 stack such as Roadshow, AmiTCP, Miami, or another compatible stack.
 
-MintPrint Settings requires `bsdsocket.library` V4 and verifies that it can
+MintPRINT needs `bsdsocket.library` V3 or newer: AmiTCP/IP 3.0 reports V3
+(3.28 in 3.0b2), Roadshow, Miami and AmiTCP 4 report V4. All the socket calls
+it makes exist in both. MintPrint Settings verifies that it can
 create a socket before opening the main window. If that check fails it shows a
 requester and exits without installing or changing the driver. The driver
 performs the same check during `Init()`, before printer.device can begin sending

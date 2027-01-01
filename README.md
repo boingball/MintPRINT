@@ -31,6 +31,15 @@ MintPrint Settings for setup, discovery and test printing.
 <img width="525" height="327" alt="image" src="https://github.com/user-attachments/assets/ba4cfd1f-8b0f-4aee-91b9-a6b221712ca5" />
 
 
+## What's new in 1.4.3
+
+- **Older TCP/IP stacks work:** `bsdsocket.library` V3, as in AmiTCP 3.0, is
+  enough.
+- **No more crash on AmigaOS 3.1** when something is printed without a running
+  TCP/IP stack. The program gets an ordinary error, and printing works as soon
+  as the stack runs.
+- **Driver revision 41.24.**
+
 ## What's new in 1.4.2
 
 - **Printed text has smooth letters** instead of an enlarged screen font, with

@@ -12,7 +12,22 @@ Keep the full version-by-version history here. The front page and Aminet
 readme should carry only a short summary of the latest version, with a link
 to this page; replace that summary when preparing the next release.
 
-[1.4.2](#142) | [1.4.1](#141) | [1.4.0](#140) | [1.3.4](#134) | [1.3.3](#133) | [1.3.2](#132) | [1.3.1](#131) | [1.3.0](#130) | [1.2.7](#127) | [1.2.6](#126) | [1.2.5](#125) | [1.2.4](#124) | [1.2.3](#123) | [1.2.2](#122) | [1.2.1](#121) | [1.2.0](#120) | [1.1.0](#110) | [1.0.3b](#103b) | [1.0.3](#103) | [1.0.2](#102) | [1.0.0](#100)
+[1.4.3](#143) | [1.4.2](#142) | [1.4.1](#141) | [1.4.0](#140) | [1.3.4](#134) | [1.3.3](#133) | [1.3.2](#132) | [1.3.1](#131) | [1.3.0](#130) | [1.2.7](#127) | [1.2.6](#126) | [1.2.5](#125) | [1.2.4](#124) | [1.2.3](#123) | [1.2.2](#122) | [1.2.1](#121) | [1.2.0](#120) | [1.1.0](#110) | [1.0.3b](#103b) | [1.0.3](#103) | [1.0.2](#102) | [1.0.0](#100)
+
+## 1.4.3
+
+- **Older TCP/IP stacks work.** MintPRINT asked for `bsdsocket.library` V4 but
+  uses nothing that V3 lacks. It now accepts V3, so AmiTCP/IP 3.0 is enough.
+  Roadshow, Miami and the others work as before.
+- **Printing without a TCP/IP stack no longer crashes AmigaOS 3.1.** The
+  driver refused to start, but that printer.device ignores the refusal and
+  uses the driver anyway. MintPRINT now refuses when the printer is opened, so
+  the program gets an ordinary error. Printing works as soon as a TCP/IP stack
+  is running, without a reboot.
+- **Driver revision 41.24.**
+
+Tested in emulation with AmiTCP/IP 3.0b2 (`bsdsocket.library` 3.28) and a
+virtual printer. Not yet tried on a real Amiga with that stack.
 
 ## 1.4.2
 

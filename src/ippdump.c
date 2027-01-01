@@ -288,7 +288,7 @@ int main(int argc, char **argv) {
 
     printf("Got IP: %s\n", ip);
 
-    SocketBase = OpenLibrary("bsdsocket.library", 4);
+    SocketBase = OpenLibrary("bsdsocket.library", 3);
     if (!SocketBase) {
         printf("Failed to open bsdsocket.library\n");
         return 1;
